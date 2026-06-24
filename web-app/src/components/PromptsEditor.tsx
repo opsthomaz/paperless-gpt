@@ -8,6 +8,9 @@ const PromptsEditor: React.FC = () => {
   const [isSaving, setIsSaving] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
+  // True once prompts have loaded; a later save failure shows an inline banner
+  // instead of replacing the whole editor.
+  const [loaded, setLoaded] = useState<boolean>(false);
 
   // AbortController cancels the in-flight request if the component re-renders before it completes
   useEffect(() => {
@@ -20,12 +23,14 @@ const PromptsEditor: React.FC = () => {
         return res.json();
       })
       .then((data) => {
+        setError(null);
         setPrompts(data);
         const first = Object.keys(data).sort()[0];
         if (first && !selectedPrompt) {
           setSelectedPrompt(first);
           setContent(data[first] || '');
         }
+        setLoaded(true);
         setIsLoading(false);
       })
       .catch((err) => {
@@ -89,7 +94,9 @@ const PromptsEditor: React.FC = () => {
     return <div className="p-4">Loading prompts...</div>;
   }
 
-  if (error && !successMessage) {
+  // Only an initial load failure replaces the whole editor; a save failure after
+  // a successful load is surfaced via the inline banner below.
+  if (error && !loaded && !successMessage) {
     return <div className="p-4 text-red-500">Error: {error}</div>;
   }
 

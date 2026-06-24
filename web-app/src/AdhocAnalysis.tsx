@@ -27,6 +27,7 @@ const AdhocAnalysis: React.FC = () => {
       setFilterTag(filterTagRes.data.tag);
     } catch (err) {
       console.error(err);
+      setError('Failed to fetch documents.');
     } finally {
       setLoading(false);
     }
@@ -40,6 +41,7 @@ const AdhocAnalysis: React.FC = () => {
       setOriginalPrompt(defaultPrompt); // kept separately to allow "Reset to Default"
     } catch (err) {
       console.error(err);
+      setError('Failed to fetch prompt template.');
     }
   };
 
@@ -133,7 +135,7 @@ const AdhocAnalysis: React.FC = () => {
         </button>
         <button
           onClick={handleStartAnalysis}
-          disabled={processing || selectedDocuments.length === 0}
+          disabled={processing || selectedDocuments.length === 0 || !prompt.trim()}
           className="bg-blue-600 text-white px-4 py-2 rounded hover:bg-blue-700 disabled:bg-gray-400"
         >
           {processing ? 'Analyzing...' : 'Start Analysis'}

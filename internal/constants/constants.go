@@ -1,3 +1,5 @@
+// Package constants holds small, widely-shared constant values that would
+// otherwise be duplicated across the codebase.
 package constants
 
 // DummyAPIKey is used as a placeholder when connecting to OpenAI-compatible services

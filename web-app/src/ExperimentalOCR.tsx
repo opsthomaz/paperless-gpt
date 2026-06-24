@@ -28,6 +28,9 @@ const ExperimentalOCR: React.FC = () => {
   const [perPageResults, setPerPageResults] = useState<OCRPageResult[]>([]);
   // useRef keeps this counter across renders without triggering re-renders
   const lastFetchedPagesDoneRef = useRef(0);
+  // Captures the document id the running OCR job was submitted for, so we save
+  // results back to the right document even if the input changes meanwhile.
+  const jobDocumentIdRef = useRef(0);
 
   const [reOcrLoading, setReOcrLoading] = useState<{ [pageIdx: number]: boolean }>({});
   const [reOcrErrors, setReOcrErrors] = useState<{ [pageIdx: number]: string }>({});
@@ -82,6 +85,7 @@ const ExperimentalOCR: React.FC = () => {
 
       setClientStatus('submitting');
       const response = await axios.post(`./api/documents/${documentId}/ocr`);
+      jobDocumentIdRef.current = documentId;
       setJobId(response.data.job_id);
       setJobStatus('pending');
       setClientStatus('idle');
@@ -89,45 +93,6 @@ const ExperimentalOCR: React.FC = () => {
       console.error(err);
       setError('Failed to submit OCR job.');
       setClientStatus('idle');
-    }
-  };
-
-  const checkJobStatus = async () => {
-    if (!jobId) return;
-
-    try {
-      const response = await axios.get(`./api/jobs/ocr/${jobId}`);
-      const newJobStatus = mapJobStatus(response.data.status);
-      setJobStatus(newJobStatus);
-      const newPagesDone = response.data.pages_done;
-      setPagesDone(newPagesDone);
-      setTotalPages(response.data.total_pages ?? null);
-
-      if (newPagesDone > lastFetchedPagesDoneRef.current) {
-        await fetchPerPageResults();
-        lastFetchedPagesDoneRef.current = newPagesDone;
-      }
-
-      if (newJobStatus === 'completed') {
-        let parsedResult: OCRCombinedResult | null = null;
-        try {
-          parsedResult = JSON.parse(response.data.result);
-        } catch {
-          setOcrResult(response.data.result);
-          return;
-        }
-        if (parsedResult) {
-          setOcrResult(parsedResult.combinedText);
-          setPerPageResults(parsedResult.perPageResults);
-        }
-      } else if (newJobStatus === 'failed') {
-        setError(response.data.error);
-      } else {
-        setTimeout(() => checkJobStatus(), refreshInterval);
-      }
-    } catch (err) {
-      console.error(err);
-      setError('Failed to check job status.');
     }
   };
 
@@ -140,7 +105,7 @@ const ExperimentalOCR: React.FC = () => {
         throw new Error('Document details not fetched.');
       }
       const requestPayload: DocumentSuggestion = {
-        id: documentId,
+        id: jobDocumentIdRef.current,
         original_document: documentDetails,
         suggested_content: ocrResult,
       };
@@ -222,10 +187,74 @@ const ExperimentalOCR: React.FC = () => {
   };
 
   useEffect(() => {
-    if (jobId) {
-      lastFetchedPagesDoneRef.current = 0;
-      checkJobStatus();
-    }
+    if (!jobId) return;
+
+    // `cancelled` + the stored timeout id let the cleanup tear down the polling
+    // chain so navigation, a new job, or StrictMode don't spawn duplicates.
+    let cancelled = false;
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    let failureCount = 0;
+    const maxFailures = 5;
+
+    lastFetchedPagesDoneRef.current = 0;
+
+    const poll = async () => {
+      if (cancelled) return;
+      try {
+        const response = await axios.get(`./api/jobs/ocr/${jobId}`);
+        if (cancelled) return;
+        failureCount = 0;
+
+        const newJobStatus = mapJobStatus(response.data.status);
+        setJobStatus(newJobStatus);
+        const newPagesDone = response.data.pages_done;
+        setPagesDone(newPagesDone);
+        setTotalPages(response.data.total_pages ?? null);
+
+        if (newPagesDone > lastFetchedPagesDoneRef.current) {
+          await fetchPerPageResults();
+          if (cancelled) return;
+          lastFetchedPagesDoneRef.current = newPagesDone;
+        }
+
+        if (newJobStatus === 'completed') {
+          let parsedResult: OCRCombinedResult | null = null;
+          try {
+            parsedResult = JSON.parse(response.data.result);
+          } catch {
+            // A non-JSON result is a status sentinel (e.g. "Skipped (already
+            // processed or other reason)"), not saveable OCR content.
+            setMessage(response.data.result);
+            return;
+          }
+          if (parsedResult) {
+            setOcrResult(parsedResult.combinedText);
+            setPerPageResults(parsedResult.perPageResults);
+          }
+        } else if (newJobStatus === 'failed') {
+          setError(response.data.error);
+        } else {
+          timeoutId = setTimeout(poll, refreshInterval);
+        }
+      } catch (err) {
+        console.error(err);
+        if (cancelled) return;
+        failureCount += 1;
+        if (failureCount >= maxFailures) {
+          setError('Failed to check job status.');
+          return;
+        }
+        // Transient error: retry with a small linear backoff.
+        timeoutId = setTimeout(poll, refreshInterval * failureCount);
+      }
+    };
+
+    poll();
+
+    return () => {
+      cancelled = true;
+      if (timeoutId) clearTimeout(timeoutId);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [jobId]);
 
@@ -246,7 +275,13 @@ const ExperimentalOCR: React.FC = () => {
             type="number"
             id="documentId"
             value={documentId}
-            onChange={(e) => setDocumentId(Number(e.target.value))}
+            onChange={(e) => {
+              setDocumentId(Number(e.target.value));
+              // Clear any results tied to the previously entered document.
+              setOcrResult('');
+              setPerPageResults([]);
+              setDocumentDetails(null);
+            }}
             className="border border-gray-300 dark:border-gray-700 rounded w-full p-2 focus:outline-none focus:ring-2 focus:ring-blue-500"
             placeholder="Enter the document ID"
           />

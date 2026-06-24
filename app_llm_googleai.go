@@ -85,10 +85,10 @@ func (p *GoogleAIProvider) Close() error {
 	return nil
 }
 
-/*
-GenerateContent implements the llms.Model interface for GoogleAIProvider.
-It adapts a single-message prompt to the Google Gemini API and wraps the result.
-*/
+// GenerateContent implements the llms.Model interface for GoogleAIProvider.
+// It adapts a single-message text prompt to the Google Gemini API and wraps the
+// result in a langchaingo ContentResponse. Only the first part of the first
+// message is used, matching how this project's callers send prompts.
 func (p *GoogleAIProvider) GenerateContent(ctx context.Context, messages []llms.MessageContent, opts ...llms.CallOption) (*llms.ContentResponse, error) {
 	if len(messages) == 0 || len(messages[0].Parts) == 0 {
 		return nil, fmt.Errorf("no prompt provided")

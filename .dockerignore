@@ -1,7 +1,15 @@
 .env
+.git
 Dockerfile
+paperless-gpt
+coverage.txt
+*.out
+*.mp4
+demo.mp4
+tests
+.beads
 web-app/e2e
 web-app/node_modules
-web-app/playwright_report
+web-app/playwright-report
 web-app/test-results
 .github

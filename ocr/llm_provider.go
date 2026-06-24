@@ -7,17 +7,18 @@ import (
 	"fmt"
 	"image"
 	"os"
+	"paperless-gpt/internal/anthropicllm"
+	"paperless-gpt/internal/claudecode"
 	"paperless-gpt/internal/textsanitize"
 	"strings"
 
-	_ "image/jpeg"
+	_ "image/jpeg" // registers the JPEG decoder used by image.Decode for dimension logging
 
 	"paperless-gpt/sanitize"
 
 	"github.com/gabriel-vasile/mimetype"
 	"github.com/sirupsen/logrus"
 	"github.com/tmc/langchaingo/llms"
-	"github.com/tmc/langchaingo/llms/anthropic"
 	"github.com/tmc/langchaingo/llms/mistral"
 	"github.com/tmc/langchaingo/llms/ollama"
 	"github.com/tmc/langchaingo/llms/openai"
@@ -48,6 +49,10 @@ func (p *LLMProvider) GetPrompt() string {
 	return p.prompt
 }
 
+// newLLMProvider builds an LLMProvider, constructing the underlying langchaingo
+// vision model for the configured VisionLLMProvider (openai, ollama, mistral,
+// anthropic or googleai). It returns an error for an unsupported provider or if
+// the client cannot be created.
 func newLLMProvider(config Config) (*LLMProvider, error) {
 	logger := log.WithFields(logrus.Fields{
 		"provider": config.VisionLLMProvider,
@@ -71,6 +76,9 @@ func newLLMProvider(config Config) (*LLMProvider, error) {
 	case "anthropic":
 		logger.Debug("Initializing Anthropic vision model")
 		model, err = createAnthropicClient(config)
+	case "claudecode":
+		logger.Debug("Initializing Claude Code vision provider (subscription-authed CLI)")
+		model = claudecode.NewFromEnv(config.VisionLLMModel)
 	case "googleai":
 		logger.Debug("Initializing Google AI vision model")
 		model, err = NewGoogleAIProvider(context.Background(), config.VisionLLMModel, config.GoogleAIAPIKey, config.GoogleAIThinkingBudget)
@@ -96,6 +104,12 @@ func newLLMProvider(config Config) (*LLMProvider, error) {
 	}, nil
 }
 
+// ProcessImage performs OCR on a single page by sending imageContent and the
+// OCR prompt to the configured vision LLM. Most providers expect a raster image
+// (sent as JPEG); googleai additionally accepts PDF bytes. pageNumber is used
+// only for logging. It returns the recognized text along with token-limit and
+// generation metadata, or an error if the model call fails or returns no
+// choices.
 func (p *LLMProvider) ProcessImage(ctx context.Context, imageContent []byte, pageNumber int) (*OCRResult, error) {
 	logger := log.WithFields(logrus.Fields{
 		"provider": p.provider,
@@ -137,7 +151,7 @@ func (p *LLMProvider) ProcessImage(ctx context.Context, imageContent []byte, pag
 	switch providerName {
 	case "openai", "mistral":
 		logger.Info("Using OpenAI image format")
-		contentPart = llms.ImageURLPart("data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(imageContent))
+		contentPart = llms.ImageURLPart("data:" + contentType + ";base64," + base64.StdEncoding.EncodeToString(imageContent))
 	case "googleai":
 		// GoogleAI supports both images and PDFs via BinaryPart
 		if isPDF {
@@ -145,11 +159,13 @@ func (p *LLMProvider) ProcessImage(ctx context.Context, imageContent []byte, pag
 			contentPart = llms.BinaryPart("application/pdf", imageContent)
 		} else {
 			logger.Info("Using GoogleAI image format")
-			contentPart = llms.BinaryPart("image/jpeg", imageContent)
+			contentPart = llms.BinaryPart(contentType, imageContent)
 		}
 	default:
 		logger.Info("Using binary image format")
-		contentPart = llms.BinaryPart("image/jpeg", imageContent)
+		// Use the detected content type so a non-JPEG raster (e.g. PNG) is not
+		// mislabeled as JPEG to the vision model.
+		contentPart = llms.BinaryPart(contentType, imageContent)
 	}
 
 	parts = []llms.ContentPart{
@@ -257,6 +273,10 @@ func createOllamaClient(config Config) (llms.Model, error) {
 	return ollama.New(opts...)
 }
 
+// resolveVisionOllamaHost returns the Ollama server URL to use for vision/OCR
+// requests, preferring the explicit config override, then the VISION_OLLAMA_HOST,
+// VISION_LLM_HOST and OLLAMA_HOST environment variables, and finally falling
+// back to the local default http://127.0.0.1:11434.
 func resolveVisionOllamaHost(config Config) string {
 	if config.VisionLLMHost != "" {
 		return config.VisionLLMHost
@@ -285,14 +305,13 @@ func createMistralClient(config Config) (llms.Model, error) {
 	)
 }
 
-// createAnthropicClient creates a new Anthropic vision model client
+// createAnthropicClient creates a new Anthropic vision model client.
+//
+// It uses the native anthropicllm provider (official SDK) rather than
+// langchaingo's bundled Anthropic client, because the latter always serializes
+// "temperature" — a sampling parameter that Claude Opus 4.7/4.8 reject with HTTP
+// 400. The native provider omits sampling params, so vision OCR works on current
+// Opus models.
 func createAnthropicClient(config Config) (llms.Model, error) {
-	apiKey := os.Getenv("ANTHROPIC_API_KEY")
-	if apiKey == "" {
-		return nil, fmt.Errorf("Anthropic API key is not set")
-	}
-	return anthropic.New(
-		anthropic.WithModel(config.VisionLLMModel),
-		anthropic.WithToken(apiKey),
-	)
+	return anthropicllm.New(config.VisionLLMModel, os.Getenv("ANTHROPIC_API_KEY"))
 }

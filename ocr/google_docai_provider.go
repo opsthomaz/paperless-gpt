@@ -25,6 +25,9 @@ type GoogleDocAIProvider struct {
 	hocrPages   []hocr.Page // Storage for HOCR pages
 }
 
+// newGoogleDocAIProvider creates a Google Document AI provider, opening a
+// Document AI client against the regional endpoint derived from
+// config.GoogleLocation.
 func newGoogleDocAIProvider(config Config) (*GoogleDocAIProvider, error) {
 	logger := log.WithFields(logrus.Fields{
 		"location":     config.GoogleLocation,
@@ -54,6 +57,12 @@ func newGoogleDocAIProvider(config Config) (*GoogleDocAIProvider, error) {
 	return provider, nil
 }
 
+// ProcessImage runs OCR on a single page or document via Google Document AI.
+// imageContent must be a supported image or PDF type (see isImageMIMEType) and
+// pageNumber is the 1-based page index recorded in metadata and any generated
+// hOCR page. It returns the extracted text and metadata; when hOCR is enabled
+// the per-page hOCR struct is also accumulated on the provider (see
+// GetHOCRPages).
 func (p *GoogleDocAIProvider) ProcessImage(ctx context.Context, imageContent []byte, pageNumber int) (*OCRResult, error) {
 	logger := log.WithFields(logrus.Fields{
 		"project_id":   p.projectID,

@@ -486,8 +486,8 @@ func TestUpdateDocuments(t *testing.T) {
 		expectedFields := map[string]interface{}{
 			"title": "New Title",
 			// do not keep previous tags since the tag generation will already take care to include old ones:
-			"tags":         []interface{}{float64(idTag2), float64(idTag3)},
-			"created_date": "1999-09-02",
+			"tags":    []interface{}{float64(idTag2), float64(idTag3)},
+			"created": "1999-09-02",
 		}
 
 		assert.Equal(t, expectedFields, updatedFields)

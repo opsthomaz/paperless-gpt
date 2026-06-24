@@ -8,6 +8,12 @@ import (
 	"github.com/tmc/langchaingo/llms"
 )
 
+// promptTokenSafetyMargin is a small buffer (in tokens) added to the measured
+// prompt size. The prompt is measured by rendering the template with empty
+// content, so the margin absorbs minor tokenization differences between that
+// render and the final prompt.
+const promptTokenSafetyMargin = 10
+
 // getAvailableTokensForContent calculates how many tokens are available for content
 // by rendering the template with empty content and counting tokens
 func getAvailableTokensForContent(tmpl *template.Template, data map[string]interface{}) (int, error) {
@@ -25,18 +31,15 @@ func getAvailableTokensForContent(tmpl *template.Template, data map[string]inter
 	// Execute template with empty content
 	var promptBuffer bytes.Buffer
 	if err := tmpl.Execute(&promptBuffer, templateData); err != nil {
-		return 0, fmt.Errorf("error executing template: %v", err)
+		return 0, fmt.Errorf("error executing template: %w", err)
 	}
 
 	// Count tokens in prompt template
-	promptTokens, err := getTokenCount(promptBuffer.String())
-	if err != nil {
-		return 0, fmt.Errorf("error counting tokens in prompt: %v", err)
-	}
+	promptTokens := getTokenCount(promptBuffer.String())
 	log.Debugf("Prompt template uses %d tokens", promptTokens)
 
 	// Add safety margin for prompt tokens
-	promptTokens += 10
+	promptTokens += promptTokenSafetyMargin
 
 	// Calculate available tokens for content
 	availableTokens := tokenLimit - promptTokens
@@ -46,8 +49,14 @@ func getAvailableTokensForContent(tmpl *template.Template, data map[string]inter
 	return availableTokens, nil
 }
 
-func getTokenCount(content string) (int, error) {
-	return llms.CountTokens(llmModel, content), nil
+// getTokenCount returns the estimated number of tokens in content for the
+// configured llmModel, using langchaingo's CountTokens.
+//
+// Note: CountTokens uses the tiktoken (OpenAI) tokenizer. For non-OpenAI models
+// (Anthropic, Gemini, Ollama, ...) it falls back to a GPT-2 encoding, so the
+// count is only approximate for those providers.
+func getTokenCount(content string) int {
+	return llms.CountTokens(llmModel, content)
 }
 
 // truncateContentByTokens truncates the content so that its token count does not exceed availableTokens.
@@ -57,11 +66,7 @@ func truncateContentByTokens(content string, availableTokens int) (string, error
 	if availableTokens < 0 || tokenLimit <= 0 {
 		return content, nil
 	}
-	totalTokens, err := getTokenCount(content)
-	if err != nil {
-		return "", fmt.Errorf("error counting tokens: %v", err)
-	}
-	if totalTokens <= availableTokens {
+	if getTokenCount(content) <= availableTokens {
 		return content, nil
 	}
 
@@ -74,11 +79,7 @@ func truncateContentByTokens(content string, availableTokens int) (string, error
 	for low <= high {
 		mid := (low + high) / 2
 		substr := string(runes[:mid])
-		count, err := getTokenCount(substr)
-		if err != nil {
-			return "", fmt.Errorf("error counting tokens in substring: %v", err)
-		}
-		if count <= availableTokens {
+		if getTokenCount(substr) <= availableTokens {
 			validCut = mid
 			low = mid + 1
 		} else {
@@ -88,11 +89,7 @@ func truncateContentByTokens(content string, availableTokens int) (string, error
 
 	truncated := string(runes[:validCut])
 	// Final verification
-	finalTokens, err := getTokenCount(truncated)
-	if err != nil {
-		return "", fmt.Errorf("error counting tokens in final truncated content: %v", err)
-	}
-	if finalTokens > availableTokens {
+	if getTokenCount(truncated) > availableTokens {
 		return "", fmt.Errorf("truncated content still exceeds the available token limit")
 	}
 	return truncated, nil

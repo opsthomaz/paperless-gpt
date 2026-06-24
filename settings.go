@@ -7,7 +7,10 @@ import (
 )
 
 const (
-	configDir    = "config"
+	// configDir is the directory (relative to the working directory) that holds
+	// the persisted server-side UI settings.
+	configDir = "config"
+	// settingsFile is the JSON file under configDir that stores the Settings struct.
 	settingsFile = "settings.json"
 )
 

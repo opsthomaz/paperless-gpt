@@ -20,7 +20,14 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// getPromptsHandler handles the GET /api/prompts endpoint
+// statusClientClosedRequest is the non-standard HTTP status code (popularized by
+// nginx) used when the client closes the connection before the server finishes
+// responding. It is returned when a re-OCR request is cancelled by the caller.
+const statusClientClosedRequest = 499
+
+// getPromptsHandler handles GET /api/prompts. It returns a JSON object mapping
+// each prompt template filename (*.tmpl) under the prompts directory to its
+// contents.
 func getPromptsHandler(c *gin.Context) {
 	promptsDir := "prompts"
 	files, err := os.ReadDir(promptsDir)
@@ -46,7 +53,9 @@ func getPromptsHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, prompts)
 }
 
-// updatePromptsHandler handles the POST /api/prompts endpoint
+// updatePromptsHandler handles POST /api/prompts. It validates and writes a
+// single prompt template file (rejecting bad names and path traversal), reloads
+// all templates, and returns the saved settings.
 func updatePromptsHandler(c *gin.Context) {
 	var req struct {
 		Filename string `json:"filename"`
@@ -71,7 +80,7 @@ func updatePromptsHandler(c *gin.Context) {
 	promptPath := filepath.Join("prompts", req.Filename)
 
 	// Validate template content
-	_, err := template.New(req.Filename).Option("missingkey=error").Funcs(sprig.FuncMap()).Parse(req.Content)
+	_, err := template.New(req.Filename).Option("missingkey=error").Funcs(sprig.HermeticTxtFuncMap()).Parse(req.Content)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("Invalid template content: %v", err)})
 		return
@@ -93,12 +102,12 @@ func updatePromptsHandler(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"message":  "Settings saved successfully",
-		"settings": settings,
+		"message": "Prompt saved successfully",
 	})
 }
 
-// getAllTagsHandler handles the GET /api/tags endpoint
+// getAllTagsHandler handles GET /api/tags. It returns a JSON object mapping
+// Paperless tag names to their numeric IDs.
 func (app *App) getAllTagsHandler(c *gin.Context) {
 	ctx := c.Request.Context()
 
@@ -112,7 +121,9 @@ func (app *App) getAllTagsHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, tags)
 }
 
-// getSettingsHandler handles the GET /api/settings endpoint
+// getSettingsHandler handles GET /api/settings. It triggers an async refresh of
+// the custom-fields cache and returns a JSON object with the current settings
+// and the cached custom fields.
 func (app *App) getSettingsHandler(c *gin.Context) {
 	// Refresh the cache when settings are requested
 	go refreshCustomFieldsCache(app.Client)
@@ -130,7 +141,9 @@ func (app *App) getSettingsHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, response)
 }
 
-// updateSettingsHandler handles the POST /api/settings endpoint
+// updateSettingsHandler handles POST /api/settings. It merges the JSON body into
+// the current settings (so partial payloads don't clear other fields), persists
+// them to disk, and returns the saved settings.
 func (app *App) updateSettingsHandler(c *gin.Context) {
 	settingsMutex.Lock()
 	defer settingsMutex.Unlock()
@@ -158,7 +171,9 @@ func (app *App) updateSettingsHandler(c *gin.Context) {
 	})
 }
 
-// getCustomFieldsHandler handles the GET /api/custom_fields endpoint
+// getCustomFieldsHandler handles GET /api/custom_fields. It returns the cached
+// custom fields as JSON; passing force_pull=true triggers an async cache refresh
+// first.
 func (app *App) getCustomFieldsHandler(c *gin.Context) {
 	// Check for "force_pull" query parameter
 	if forcePull := c.Query("force_pull"); forcePull == "true" {
@@ -172,7 +187,8 @@ func (app *App) getCustomFieldsHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, customFieldsCache)
 }
 
-// documentsHandler handles the GET /api/documents endpoint
+// documentsHandler handles GET /api/documents. It returns up to 25 documents
+// carrying the configured manual tag, as JSON.
 func (app *App) documentsHandler(c *gin.Context) {
 	ctx := c.Request.Context()
 
@@ -186,7 +202,9 @@ func (app *App) documentsHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, documents)
 }
 
-// generateSuggestionsHandler handles the POST /api/generate-suggestions endpoint
+// generateSuggestionsHandler handles POST /api/generate-suggestions. It runs the
+// configured LLM over the requested documents and returns the suggested titles,
+// tags, correspondents and/or content as JSON.
 func (app *App) generateSuggestionsHandler(c *gin.Context) {
 	ctx := c.Request.Context()
 
@@ -207,7 +225,9 @@ func (app *App) generateSuggestionsHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, results)
 }
 
-// updateDocumentsHandler handles the PATCH /api/update-documents endpoint
+// updateDocumentsHandler handles PATCH /api/update-documents. It applies the
+// supplied document suggestions to Paperless and returns 200 with an empty body
+// on success.
 func (app *App) updateDocumentsHandler(c *gin.Context) {
 	ctx := c.Request.Context()
 	var documents []DocumentSuggestion
@@ -227,6 +247,9 @@ func (app *App) updateDocumentsHandler(c *gin.Context) {
 	c.Status(http.StatusOK)
 }
 
+// submitOCRJobHandler handles POST /api/documents/:id/ocr. It enqueues an
+// asynchronous OCR job for the given document and returns 202 Accepted with the
+// generated job_id, which callers poll via getJobStatusHandler.
 func (app *App) submitOCRJobHandler(c *gin.Context) {
 	documentIDStr := c.Param("id")
 	documentID, err := strconv.Atoi(documentIDStr)
@@ -253,6 +276,9 @@ func (app *App) submitOCRJobHandler(c *gin.Context) {
 	c.JSON(http.StatusAccepted, gin.H{"job_id": jobID})
 }
 
+// getJobStatusHandler handles GET /api/jobs/ocr/:job_id. It returns the job's
+// status and page progress as JSON, including the result on completion or the
+// error message on failure, or 404 if the job is unknown.
 func (app *App) getJobStatusHandler(c *gin.Context) {
 	jobID := c.Param("job_id")
 
@@ -281,6 +307,8 @@ func (app *App) getJobStatusHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, response)
 }
 
+// getAllJobsHandler handles GET /api/jobs/ocr. It returns a JSON array of all
+// known OCR jobs with their status and page progress.
 func (app *App) getAllJobsHandler(c *gin.Context) {
 	jobs := jobStore.GetAllJobs()
 
@@ -307,7 +335,9 @@ func (app *App) getAllJobsHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, jobList)
 }
 
-// POST /api/ocr/jobs/:job_id/stop
+// stopOCRJobHandler handles POST /api/ocr/jobs/:job_id/stop. It cancels the
+// running OCR job's context and returns 204 No Content, or 404 if no running job
+// has that ID.
 func (app *App) stopOCRJobHandler(c *gin.Context) {
 	jobID := c.Param("job_id")
 	jobCancellersMu.Lock()
@@ -321,7 +351,8 @@ func (app *App) stopOCRJobHandler(c *gin.Context) {
 	c.Status(http.StatusNoContent)
 }
 
-// getDocumentHandler handles the retrieval of a document by its ID
+// getDocumentHandler returns the gin handler for GET /api/documents/:id, which
+// fetches a single document from Paperless by ID and returns it as JSON.
 func (app *App) getDocumentHandler() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		id := c.Param("id")
@@ -340,7 +371,9 @@ func (app *App) getDocumentHandler() gin.HandlerFunc {
 	}
 }
 
-// getOCRPagesHandler returns per-page OCR results for a document
+// getOCRPagesHandler handles GET /api/documents/:id/ocr_pages. It returns the
+// stored per-page OCR results for the document (text, OCR-limit flag and parsed
+// generation info) as JSON.
 func (app *App) getOCRPagesHandler(c *gin.Context) {
 	id := c.Param("id")
 	parsedID, err := strconv.Atoi(id)
@@ -381,6 +414,11 @@ func (app *App) getOCRPagesHandler(c *gin.Context) {
 	})
 }
 
+// reOCRPageHandler handles POST /api/documents/:id/ocr_pages/:pageIndex/reocr. It
+// re-runs OCR on a single page, persists the new result, and returns the text,
+// OCR-limit flag and generation info as JSON. A cancelled run returns status 499
+// (client closed request); any previous in-flight re-OCR for the same page is
+// cancelled first.
 func (app *App) reOCRPageHandler(c *gin.Context) {
 	id := c.Param("id")
 	pageIdxStr := c.Param("pageIndex")
@@ -429,7 +467,7 @@ func (app *App) reOCRPageHandler(c *gin.Context) {
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			log.Infof("Re-OCR for doc %d page %d cancelled.", parsedID, pageIdx)
-			c.Status(499)
+			c.Status(statusClientClosedRequest)
 		} else {
 			log.Errorf("Failed to re-OCR doc %d page %d: %v", parsedID, pageIdx, err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to re-OCR page"})
@@ -460,7 +498,9 @@ func (app *App) reOCRPageHandler(c *gin.Context) {
 	})
 }
 
-// cancelReOCRPageHandler handles the DELETE request to cancel an ongoing re-OCR for a specific page.
+// cancelReOCRPageHandler handles DELETE /api/documents/:id/ocr_pages/:pageIndex/reocr.
+// It cancels an in-flight re-OCR for the page and returns 204 No Content, or 404
+// if no re-OCR is currently running for it.
 func (app *App) cancelReOCRPageHandler(c *gin.Context) {
 	id := c.Param("id")
 	pageIdxStr := c.Param("pageIndex")
@@ -496,8 +536,12 @@ func (app *App) cancelReOCRPageHandler(c *gin.Context) {
 
 // Section for local-db actions
 
+// getModificationHistoryHandler handles GET /api/modifications. It returns a
+// paginated JSON list of document modifications (controlled by the page and
+// pageSize query parameters) along with the total item and page counts.
 func (app *App) getModificationHistoryHandler(c *gin.Context) {
-	// Parse pagination parameters
+	// Parse pagination parameters. Defaults: page 1, pageSize 20; pageSize is
+	// capped at 100 to bound the query and response size.
 	page := 1
 	pageSize := 20
 
@@ -527,6 +571,10 @@ func (app *App) getModificationHistoryHandler(c *gin.Context) {
 	})
 }
 
+// undoModificationHandler handles POST /api/undo-modification/:id. It reverts the
+// referenced modification by restoring the document's previous title, tags or
+// content in Paperless, marks the modification as undone, and returns 200 on
+// success.
 func (app *App) undoModificationHandler(c *gin.Context) {
 	id := c.Param("id")
 	modID, err := strconv.Atoi(id)
@@ -600,7 +648,9 @@ func (app *App) undoModificationHandler(c *gin.Context) {
 	c.Status(http.StatusOK)
 }
 
-// analyzeDocumentsHandler handles the POST /api/analyze-documents endpoint
+// analyzeDocumentsHandler handles POST /api/analyze-documents. It renders the
+// caller-supplied prompt template against the requested documents, calls the
+// LLM, and returns the model's response as JSON under "result".
 func (app *App) analyzeDocumentsHandler(c *gin.Context) {
 	ctx := c.Request.Context()
 
@@ -624,7 +674,7 @@ func (app *App) analyzeDocumentsHandler(c *gin.Context) {
 	}
 
 	// Create a new template from the prompt string in the request
-	tmpl, err := template.New("adhoc-analysis").Funcs(sprig.FuncMap()).Parse(req.Prompt)
+	tmpl, err := template.New("adhoc-analysis").Funcs(sprig.HermeticTxtFuncMap()).Parse(req.Prompt)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid prompt template"})
 		log.Errorf("Invalid prompt template: %v", err)
@@ -655,7 +705,8 @@ func (app *App) analyzeDocumentsHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"result": llmResponse})
 }
 
-// getVersionHandler handles the GET /api/version endpoint
+// getVersionHandler handles GET /api/version. It returns the build's version,
+// commit and build date as JSON.
 func getVersionHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"version":   version,

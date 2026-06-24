@@ -1,3 +1,8 @@
+// Package ocr provides a pluggable set of OCR providers behind a common
+// Provider interface. NewProvider selects an implementation (LLM vision models,
+// Google Document AI, Azure Document Intelligence, Mistral OCR, Docling or
+// iOS-OCR-Server) from a Config, and each provider turns a single page's bytes
+// into an OCRResult.
 package ocr
 
 import (
@@ -9,6 +14,8 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
+// log is the shared logger for the ocr package. Its verbosity is controlled via
+// SetLogLevel.
 var log = logrus.New()
 
 // OCRResult holds the output from OCR processing

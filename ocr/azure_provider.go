@@ -15,6 +15,9 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
+// Azure Document Intelligence REST defaults. defaultTimeout is expressed in
+// seconds (it is converted to a time.Duration in newAzureProvider), and
+// pollingInterval is the delay between asynchronous result polls.
 const (
 	apiVersion                 = "2024-11-30"
 	defaultModelID             = "prebuilt-read"
@@ -33,11 +36,15 @@ type AzureProvider struct {
 	outputContentFormat string
 }
 
-// Request body for Azure Document Intelligence
+// analyzeRequest is the JSON request body submitted to the Azure Document
+// Intelligence analyze endpoint; it carries the document bytes as base64.
 type analyzeRequest struct {
 	Base64Source string `json:"base64Source"`
 }
 
+// newAzureProvider creates an Azure Document Intelligence provider, applying
+// defaults for the model ID, output content format and request timeout, and
+// configuring a retrying HTTP client.
 func newAzureProvider(config Config) (*AzureProvider, error) {
 	logger := log.WithFields(logrus.Fields{
 		"endpoint": config.AzureEndpoint,
@@ -88,6 +95,11 @@ func newAzureProvider(config Config) (*AzureProvider, error) {
 	return provider, nil
 }
 
+// ProcessImage runs OCR on a single document via Azure Document Intelligence.
+// imageContent must be a supported image or PDF type (see isImageMIMEType);
+// pageNumber is used only for logging. It submits the document, polls the
+// asynchronous analyze operation until completion, and returns the extracted
+// text plus page metadata, or an error on timeout or failure.
 func (p *AzureProvider) ProcessImage(ctx context.Context, imageContent []byte, pageNumber int) (*OCRResult, error) {
 	logger := log.WithFields(logrus.Fields{
 		"model_id": p.modelID,
@@ -137,6 +149,8 @@ func (p *AzureProvider) ProcessImage(ctx context.Context, imageContent []byte, p
 	return ocrResult, nil
 }
 
+// submitDocument starts an asynchronous analyze operation for imageContent and
+// returns the Operation-Location URL used to poll for the result.
 func (p *AzureProvider) submitDocument(ctx context.Context, imageContent []byte) (string, error) {
 	outputFormatParam := ""
 	if p.outputContentFormat != "text" {
@@ -181,6 +195,8 @@ func (p *AzureProvider) submitDocument(ctx context.Context, imageContent []byte)
 	return operationLocation, nil
 }
 
+// pollForResults polls operationLocation on a fixed interval until the analyze
+// operation succeeds, fails, or the context (bounded by p.timeout) expires.
 func (p *AzureProvider) pollForResults(ctx context.Context, operationLocation string) (*AzureDocumentResult, error) {
 	logger := log.WithField("operation_location", operationLocation)
 	logger.Debug("Starting to poll for results")

@@ -202,7 +202,7 @@ func (p *DoclingProvider) ProcessImage(ctx context.Context, imageContent []byte,
 	return result, nil
 }
 
-// DoclingConvertResponse mirrors the structure of the /v1alpha/convert/file JSON response
+// DoclingConvertResponse mirrors the structure of the /v1/convert/file JSON response
 type DoclingConvertResponse struct {
 	Document DoclingDocumentResponse `json:"document"`
 	Status   string                  `json:"status"`

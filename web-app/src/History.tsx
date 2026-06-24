@@ -24,6 +24,9 @@ const History: React.FC = () => {
   const [modifications, setModifications] = useState<ModificationHistory[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  // True once the first fetch has succeeded; lets us show a full-page error only
+  // for the initial load and an inline banner for later fetch/undo failures.
+  const [loaded, setLoaded] = useState(false);
   const [paperlessUrl, setPaperlessUrl] = useState<string>('');
   const [currentPage, setCurrentPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
@@ -55,6 +58,7 @@ const History: React.FC = () => {
 
   const fetchModifications = async (page: number) => {
     setLoading(true);
+    setError(null);
     try {
       const response = await fetch(`./api/modifications?page=${page}&pageSize=${pageSize}`);
       if (!response.ok) {
@@ -64,6 +68,7 @@ const History: React.FC = () => {
       setModifications(data.items);
       setTotalPages(data.totalPages);
       setTotalItems(data.totalItems);
+      setLoaded(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unknown error occurred');
     } finally {
@@ -102,7 +107,9 @@ const History: React.FC = () => {
     );
   }
 
-  if (error) {
+  // Only the initial load failure replaces the whole view; later fetch/undo
+  // errors are shown as an inline banner so the existing content stays visible.
+  if (error && !loaded) {
     return (
       <div className="text-red-500 dark:text-red-400 p-4 text-center">
         Error: {error}
@@ -118,6 +125,11 @@ const History: React.FC = () => {
       <div className="mb-6 text-sm text-gray-500 dark:text-gray-400">
         Note: when undoing tag changes, this will not re-add 'paperless-gpt-auto'
       </div>
+      {error && (
+        <div className="mb-6 bg-red-100 border border-red-400 text-red-700 px-4 py-3 rounded" role="alert">
+          <span className="block sm:inline">{error}</span>
+        </div>
+      )}
       {modifications.length === 0 ? (
         <p className="text-gray-500 dark:text-gray-400 text-center">
           No modifications found

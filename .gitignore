@@ -14,3 +14,5 @@ dist/
 *.tsbuildinfo
 test-build
 paperless-gpt
+coverage.txt
+*.out

@@ -68,5 +68,6 @@ type AzureBoundingBox struct {
 	Polygon    []float64 `json:"polygon"`
 }
 
-// AzureStyle represents style information for text segments - changed to interface{} as per input
+// AzureStyle represents style information for text segments. Azure returns a
+// heterogeneous array here, so it is modeled as an untyped interface{}.
 type AzureStyle interface{}

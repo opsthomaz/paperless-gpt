@@ -31,7 +31,7 @@ import (
 	"gorm.io/gorm"
 )
 
-// PaperlessClient struct to interact with the Paperless-NGX API
+// PaperlessClient interacts with the Paperless-NGX API.
 type PaperlessClient struct {
 	BaseURL     string
 	APIToken    string
@@ -52,6 +52,9 @@ type DocumentType struct {
 	Name string `json:"name"`
 }
 
+// hasSameTags reports whether original and suggested contain the same tags
+// regardless of order. It copies the inputs, so the caller's slices are not
+// reordered.
 func hasSameTags(original, suggested []string) bool {
 	if len(original) != len(suggested) {
 		return false
@@ -78,8 +81,15 @@ func hasSameTags(original, suggested []string) bool {
 	return true
 }
 
+// selectOptionErrorRegex extracts the {label, id} pairs that Paperless-ngx
+// embeds in select custom-field validation errors, so a human-readable label
+// can be remapped to the option id the API expects.
 var selectOptionErrorRegex = regexp.MustCompile(`(?i)(?:'|")label(?:'|")\s*:\s*(?:'|")([^'"]+)(?:'|")\s*,\s*(?:'|")id(?:'|")\s*:\s*(?:'|")([^'"]+)(?:'|")`)
 
+// remapSelectCustomFieldLabelsFromError inspects a Paperless-ngx custom-field
+// validation error response and, for any select field whose value was sent as a
+// label instead of an option id, rewrites updatedFields["custom_fields"] in
+// place to use the id parsed from the error. It reports whether anything changed.
 func remapSelectCustomFieldLabelsFromError(updatedFields map[string]interface{}, responseBody []byte, documentID int) bool {
 	customFields, ok := updatedFields["custom_fields"].([]CustomFieldResponse)
 	if !ok || len(customFields) == 0 {
@@ -130,6 +140,9 @@ func remapSelectCustomFieldLabelsFromError(updatedFields map[string]interface{},
 	return changed
 }
 
+// parseSelectOptionsFromValidationMessages builds a lower-cased label -> id
+// lookup from the select-option pairs embedded in Paperless-ngx validation
+// messages.
 func parseSelectOptionsFromValidationMessages(messages []string) map[string]string {
 	options := make(map[string]string)
 	for _, message := range messages {
@@ -148,6 +161,10 @@ func parseSelectOptionsFromValidationMessages(messages []string) map[string]stri
 	return options
 }
 
+// getPaperlessHTTPTimeout resolves the Paperless HTTP client timeout from the
+// PAPERLESS_HTTP_TIMEOUT environment variable: an empty value uses the 5-minute
+// default, "0" disables the timeout, and an invalid or negative value logs a
+// warning and falls back to the default.
 func getPaperlessHTTPTimeout() time.Duration {
 	const defaultTimeout = 5 * time.Minute
 
@@ -195,7 +212,10 @@ func NewPaperlessClient(baseURL, apiToken string) *PaperlessClient {
 	}
 }
 
-// Do method to make requests to the Paperless-NGX API
+// Do executes an HTTP request against the Paperless-NGX API. It sets the
+// authentication header (and a JSON content type when a body is present) and
+// returns an error when an "api/" endpoint unexpectedly responds with HTML
+// instead of JSON, which usually signals a TLS or authentication problem.
 func (client *PaperlessClient) Do(ctx context.Context, method, path string, body io.Reader) (*http.Response, error) {
 	url := fmt.Sprintf("%s/%s", client.BaseURL, strings.TrimLeft(path, "/"))
 	req, err := http.NewRequestWithContext(ctx, method, url, body)
@@ -249,6 +269,21 @@ func (client *PaperlessClient) Do(ctx context.Context, method, path string, body
 	return resp, nil
 }
 
+// findTagIDByName returns the ID of an existing tag whose name matches name,
+// trying an exact match first and then a case-insensitive scan. This prevents
+// creating near-duplicate tags that differ only in casing (e.g. "Soja" vs "soja").
+func findTagIDByName(availableTags map[string]int, name string) (int, bool) {
+	if id, ok := availableTags[name]; ok {
+		return id, true
+	}
+	for existing, id := range availableTags {
+		if strings.EqualFold(existing, name) {
+			return id, true
+		}
+	}
+	return 0, false
+}
+
 // GetAllTags retrieves all tags from the Paperless-NGX API
 func (client *PaperlessClient) GetAllTags(ctx context.Context) (map[string]int, error) {
 	tagIDMapping := make(map[string]int)
@@ -294,7 +329,7 @@ func (client *PaperlessClient) GetAllTags(ctx context.Context) (map[string]int, 
 						path += "?" + parsedURL.RawQuery
 					}
 				} else {
-					return nil, fmt.Errorf("failed to parse next URL: %v", err)
+					return nil, fmt.Errorf("failed to parse next URL: %w", err)
 				}
 			} else {
 				path = strings.TrimPrefix(nextURL, "/")
@@ -307,7 +342,9 @@ func (client *PaperlessClient) GetAllTags(ctx context.Context) (map[string]int, 
 	return tagIDMapping, nil
 }
 
-// GetDocumentCountByTag checks if there is a document for the specified tag (it is much faster than api/documents/)
+// GetDocumentCountByTag returns the number of documents associated with the
+// specified tag by querying the tags endpoint (much faster than listing
+// api/documents/). It returns 0 when no tag matches the given name.
 func (client *PaperlessClient) GetDocumentCountByTag(ctx context.Context, tag string) (int, error) {
 	path := fmt.Sprintf("api/tags/?name__iexact=%s", url.QueryEscape(tag))
 
@@ -498,6 +535,8 @@ func (client *PaperlessClient) DownloadPDF(ctx context.Context, document Documen
 	return io.ReadAll(resp.Body)
 }
 
+// GetDocument fetches a single document by ID, resolving its tag, correspondent,
+// document-type, and custom-field IDs to their display names.
 func (client *PaperlessClient) GetDocument(ctx context.Context, documentID int) (Document, error) {
 	// TODO: This function can be optimized by caching the results of GetAllTags, GetAllCorrespondents, and GetCustomFields.
 	// A simple time-based cache could be implemented in the PaperlessClient to avoid fetching this data on every call.
@@ -658,7 +697,7 @@ func (client *PaperlessClient) UpdateDocuments(ctx context.Context, documents []
 				if tagName == "" {
 					continue
 				}
-				if tagID, exists := availableTags[tagName]; exists {
+				if tagID, exists := findTagIDByName(availableTags, tagName); exists {
 					finalTagIDs = append(finalTagIDs, tagID)
 				} else if tagsAutoCreate {
 					// Auto-create the tag if it doesn't exist
@@ -715,9 +754,11 @@ func (client *PaperlessClient) UpdateDocuments(ctx context.Context, documents []
 		}
 
 		// --- TITLE ---
+		// Paperless-ngx limits the document title field to 128 characters.
+		const maxTitleLength = 128
 		suggestedTitle := document.SuggestedTitle
-		if len(suggestedTitle) > 128 {
-			suggestedTitle = suggestedTitle[:128]
+		if r := []rune(suggestedTitle); len(r) > maxTitleLength {
+			suggestedTitle = string(r[:maxTitleLength])
 		}
 		if suggestedTitle != "" && suggestedTitle != originalDoc.Title {
 			originalFields["title"] = originalDoc.Title
@@ -727,12 +768,20 @@ func (client *PaperlessClient) UpdateDocuments(ctx context.Context, documents []
 		// --- CREATED DATE ---
 		suggestedCreatedDate := document.SuggestedCreatedDate
 		if suggestedCreatedDate != "" {
-			// Validate format YYYY-MM-DD
-			if matched := regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`).MatchString(suggestedCreatedDate); matched {
-				originalFields["created_date"] = document.OriginalDocument.CreatedDate
+			// Validate that it is a real calendar date (time.Parse rejects e.g.
+			// 2008-13-45, which a format-only regex would accept and Paperless would
+			// then 400 on, failing the whole document update) and not in the future.
+			parsed, perr := time.Parse("2006-01-02", suggestedCreatedDate)
+			switch {
+			case perr != nil:
+				log.Warnf("Invalid created_date for document %d: %q (expected a real YYYY-MM-DD date), skipping.", documentID, suggestedCreatedDate)
+			case parsed.After(time.Now()):
+				log.Warnf("Suggested created_date %s for document %d is in the future, skipping.", suggestedCreatedDate, documentID)
+			default:
+				// Use the same key ("created", the Paperless-ngx v9+ API field) for both maps
+				// so the modification-history loop below records the real new value, not "<nil>".
+				originalFields["created"] = document.OriginalDocument.CreatedDate
 				updatedFields["created"] = suggestedCreatedDate
-			} else {
-				log.Warnf("Invalid created_date format for document %d: %s. Expected YYYY-MM-DD, skipping.", documentID, suggestedCreatedDate)
 			}
 		}
 
@@ -921,7 +970,9 @@ func (client *PaperlessClient) UpdateDocuments(ctx context.Context, documents []
 						tagPath := fmt.Sprintf("api/documents/%d/", documentID)
 						tagResp, err := client.Do(ctx, "PATCH", tagPath, bytes.NewBuffer(tagJsonData))
 						if err == nil {
-							defer tagResp.Body.Close()
+							// Close explicitly per iteration instead of deferring inside the
+							// per-document loop, which would keep N response bodies open until
+							// the whole batch finishes.
 							if tagResp.StatusCode == http.StatusOK {
 								log.Infof("Document %d: Successfully removed auto/manual tag", documentID)
 								// Record this tag change with tag names for both PreviousValue and NewValue
@@ -938,6 +989,7 @@ func (client *PaperlessClient) UpdateDocuments(ctx context.Context, documents []
 								bodyBytes, _ := io.ReadAll(tagResp.Body)
 								log.Warnf("Failed to remove auto/manual tag: %d, %s", tagResp.StatusCode, string(bodyBytes))
 							}
+							tagResp.Body.Close()
 						}
 					}
 				}
@@ -1084,33 +1136,41 @@ func (client *PaperlessClient) DownloadDocumentAsImages(ctx context.Context, doc
 				return err
 			}
 
-			// Encode to buffer first to measure size
+			// Encode to buffer at the configured quality, measuring size.
+			quality := imageJPEGQuality
+			if quality <= 0 {
+				quality = defaultJPEGQuality
+			}
 			buf := &bytes.Buffer{}
-			if err := jpeg.Encode(buf, img, &jpeg.Options{Quality: jpeg.DefaultQuality}); err != nil {
+			if err := jpeg.Encode(buf, img, &jpeg.Options{Quality: quality}); err != nil {
 				return err
 			}
 
-			// Try moderate quality reduction first to avoid OCR-affecting artifacts
-			// More granular steps (85, 80, 75, 70, 65, 60)
-			for q := 85; buf.Len() > imageMaxFileBytes && q >= 60; q -= 5 {
+			// If over the size limit, step quality down (never above the configured
+			// quality) before falling back to resizing, to limit OCR-affecting artifacts.
+			for buf.Len() > imageMaxFileBytes && quality > 60 {
+				quality -= 5
 				buf.Reset()
-				if err := jpeg.Encode(buf, img, &jpeg.Options{Quality: q}); err != nil {
+				if err := jpeg.Encode(buf, img, &jpeg.Options{Quality: quality}); err != nil {
 					return err
 				}
 			}
 
-			// If quality reduction wasn't enough, resize the image as last resort
-			if buf.Len() > imageMaxFileBytes {
-				// Calculate precise scale factor needed to meet file size target
+			// If quality reduction wasn't enough, resize down repeatedly (Lanczos)
+			// until the encoded JPEG is actually under the size limit, or a readable
+			// floor is reached. Re-encoding at the same reduced quality and re-checking
+			// guarantees the byte cap is honored (a single resize might still overflow).
+			for buf.Len() > imageMaxFileBytes {
 				scale := math.Sqrt(float64(imageMaxFileBytes) / float64(buf.Len()))
-
-				// Resize image proportionally using high-quality Lanczos algorithm
-				img = imaging.Resize(img,
-					int(float64(img.Bounds().Dx())*scale),
-					int(float64(img.Bounds().Dy())*scale),
-					imaging.Lanczos)
+				newW := int(float64(img.Bounds().Dx()) * scale)
+				newH := int(float64(img.Bounds().Dy()) * scale)
+				if newW < 200 || newH < 200 {
+					// Don't shrink below a readable floor; accept the current buffer.
+					break
+				}
+				img = imaging.Resize(img, newW, newH, imaging.Lanczos)
 				buf.Reset()
-				if err := jpeg.Encode(buf, img, &jpeg.Options{Quality: jpeg.DefaultQuality}); err != nil {
+				if err := jpeg.Encode(buf, img, &jpeg.Options{Quality: quality}); err != nil {
 					return err
 				}
 			}
@@ -1341,10 +1401,14 @@ func (client *PaperlessClient) CreateOrGetCorrespondent(ctx context.Context, cor
 		return 0, fmt.Errorf("error fetching correspondents: %w", err)
 	}
 
-	// Check if correspondent already exists
-	if id, exists := correspondents[correspondent.Name]; exists {
-		log.Infof("Using existing correspondent with name %s and ID %d", correspondent.Name, id)
-		return id, nil
+	// Check if a correspondent already exists, matching case-insensitively to avoid
+	// creating near-duplicates that differ only in casing (e.g. "Mario Kido" vs
+	// "mario kido"), mirroring CreateOrGetDocumentType.
+	for existingName, id := range correspondents {
+		if strings.EqualFold(existingName, correspondent.Name) {
+			log.Infof("Using existing correspondent with name %s and ID %d", existingName, id)
+			return id, nil
+		}
 	}
 
 	// If not found, create new correspondent
@@ -1376,39 +1440,64 @@ func (client *PaperlessClient) CreateOrGetCorrespondent(ctx context.Context, cor
 	return createdCorrespondent.ID, nil
 }
 
-// CorrespondentResponse represents the response structure for correspondents
-type CorrespondentResponse struct {
-	Results []struct {
-		ID   int    `json:"id"`
-		Name string `json:"name"`
-	} `json:"results"`
+// nextPaginationPath converts a Paperless-ngx "next" URL (absolute or relative)
+// into a path usable by client.Do. Returns "" when there is no next page.
+func nextPaginationPath(nextURL string) string {
+	if nextURL == "" {
+		return ""
+	}
+	if strings.HasPrefix(nextURL, "http") {
+		parsedURL, err := url.Parse(nextURL)
+		if err != nil {
+			return ""
+		}
+		path := strings.TrimPrefix(parsedURL.Path, "/")
+		if parsedURL.RawQuery != "" {
+			path += "?" + parsedURL.RawQuery
+		}
+		return path
+	}
+	return strings.TrimPrefix(nextURL, "/")
 }
 
-// GetAllCorrespondents retrieves all correspondents from the Paperless-NGX API
+// GetAllCorrespondents retrieves all correspondents from the Paperless-NGX API,
+// following pagination so large installs don't get a silently truncated map
+// (which would otherwise cause duplicate correspondents to be created).
 func (client *PaperlessClient) GetAllCorrespondents(ctx context.Context) (map[string]int, error) {
 	correspondentIDMapping := make(map[string]int)
-	path := "api/correspondents/?page_size=9999"
+	path := "api/correspondents/"
 
-	resp, err := client.Do(ctx, "GET", path, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
+	for path != "" {
+		resp, err := client.Do(ctx, "GET", path, nil)
+		if err != nil {
+			return nil, err
+		}
 
-	if resp.StatusCode != http.StatusOK {
-		bodyBytes, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("error fetching correspondents: %d, %s", resp.StatusCode, string(bodyBytes))
-	}
+		if resp.StatusCode != http.StatusOK {
+			bodyBytes, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			return nil, fmt.Errorf("error fetching correspondents: %d, %s", resp.StatusCode, string(bodyBytes))
+		}
 
-	var correspondentsResponse CorrespondentResponse
+		var correspondentsResponse struct {
+			Results []struct {
+				ID   int    `json:"id"`
+				Name string `json:"name"`
+			} `json:"results"`
+			Next string `json:"next"`
+		}
 
-	err = json.NewDecoder(resp.Body).Decode(&correspondentsResponse)
-	if err != nil {
-		return nil, err
-	}
+		err = json.NewDecoder(resp.Body).Decode(&correspondentsResponse)
+		resp.Body.Close()
+		if err != nil {
+			return nil, err
+		}
 
-	for _, correspondent := range correspondentsResponse.Results {
-		correspondentIDMapping[correspondent.Name] = correspondent.ID
+		for _, correspondent := range correspondentsResponse.Results {
+			correspondentIDMapping[correspondent.Name] = correspondent.ID
+		}
+
+		path = nextPaginationPath(correspondentsResponse.Next)
 	}
 
 	return correspondentIDMapping, nil
@@ -1461,32 +1550,39 @@ func (client *PaperlessClient) CreateOrGetDocumentType(ctx context.Context, name
 	return created.ID, nil
 }
 
-// GetAllDocumentTypes retrieves all document types from the Paperless-NGX API
+// GetAllDocumentTypes retrieves all document types from the Paperless-NGX API,
+// following pagination so installs with many document types aren't truncated.
 func (client *PaperlessClient) GetAllDocumentTypes(ctx context.Context) ([]DocumentType, error) {
 	var allDocumentTypes []DocumentType
-	path := "api/document_types/?page_size=1000" // Assuming a reasonable limit
+	path := "api/document_types/"
 
-	resp, err := client.Do(ctx, "GET", path, nil)
-	if err != nil {
-		return nil, err
+	for path != "" {
+		resp, err := client.Do(ctx, "GET", path, nil)
+		if err != nil {
+			return nil, err
+		}
+
+		if resp.StatusCode != http.StatusOK {
+			bodyBytes, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			return nil, fmt.Errorf("error fetching document types: %d, %s", resp.StatusCode, string(bodyBytes))
+		}
+
+		var response struct {
+			Results []DocumentType `json:"results"`
+			Next    string         `json:"next"`
+		}
+
+		err = json.NewDecoder(resp.Body).Decode(&response)
+		resp.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+
+		allDocumentTypes = append(allDocumentTypes, response.Results...)
+
+		path = nextPaginationPath(response.Next)
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		bodyBytes, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("error fetching document types: %d, %s", resp.StatusCode, string(bodyBytes))
-	}
-
-	var response struct {
-		Results []DocumentType `json:"results"`
-	}
-
-	err = json.NewDecoder(resp.Body).Decode(&response)
-	if err != nil {
-		return nil, err
-	}
-
-	allDocumentTypes = append(allDocumentTypes, response.Results...)
 
 	return allDocumentTypes, nil
 }

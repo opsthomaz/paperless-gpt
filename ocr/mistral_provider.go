@@ -15,9 +15,18 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
+// Mistral OCR API endpoints. Declared as package vars (rather than consts) so
+// tests can redirect them at a mock HTTP server.
 var (
 	mistralOCREndpoint   = "https://api.mistral.ai/v1/ocr"
 	mistralFilesEndpoint = "https://api.mistral.ai/v1/files"
+)
+
+// HTTP client timeouts for the individual Mistral OCR API calls.
+const (
+	mistralFileUploadTimeout = 30 * time.Second
+	mistralSignedURLTimeout  = 180 * time.Second
+	mistralOCRRequestTimeout = 60 * time.Second
 )
 
 // MistralOCRProvider implements the OCR Provider interface using Mistral's OCR API
@@ -66,7 +75,8 @@ type MistralFileUploadResponse struct {
 	CreatedAt int64  `json:"created_at"`
 }
 
-// NewMistralOCRProvider creates a new instance of the Mistral OCR provider
+// newMistralOCRProvider creates a new Mistral OCR provider. It requires an API
+// key and defaults the model to "mistral-ocr-latest" when none is configured.
 func newMistralOCRProvider(config Config) (Provider, error) {
 	if config.MistralAPIKey == "" {
 		return nil, fmt.Errorf("missing required Mistral API key")
@@ -193,7 +203,7 @@ func (p *MistralOCRProvider) uploadFile(data []byte) (string, error) {
 		"body_size":    body.Len(),
 	}).Debug("Sending file upload request")
 
-	client := &http.Client{Timeout: time.Second * 30}
+	client := &http.Client{Timeout: mistralFileUploadTimeout}
 	resp, err := client.Do(req)
 	if err != nil {
 		logger.WithError(err).Error("File upload request failed")
@@ -248,7 +258,7 @@ func (p *MistralOCRProvider) getSignedURL(fileID string) (string, error) {
 
 	logger.WithField("url", url).Debug("Sending signed URL request")
 
-	client := &http.Client{Timeout: time.Second * 180}
+	client := &http.Client{Timeout: mistralSignedURLTimeout}
 	resp, err := client.Do(req)
 	if err != nil {
 		logger.WithError(err).Error("Signed URL request failed")
@@ -319,7 +329,7 @@ func (p *MistralOCRProvider) processDocument(req MistralOCRRequest, logger *logr
 		"api_key_len": len(p.apiKey),
 	}).Debug("Sending OCR request")
 
-	client := &http.Client{Timeout: time.Second * 60} // Increased timeout for OCR processing
+	client := &http.Client{Timeout: mistralOCRRequestTimeout}
 	resp, err := client.Do(httpReq)
 	if err != nil {
 		logger.WithError(err).Error("OCR request failed")

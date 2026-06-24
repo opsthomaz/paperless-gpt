@@ -17,7 +17,10 @@ export const mapJobStatus = (raw: string | null | undefined): OCRJobStatus => {
     case 'cancelled':
       return raw;
     default:
-      throw new Error(`Unknown job status: ${raw}`);
+      // Don't throw on an unexpected status string: fall back to 'pending' so
+      // polling keeps running rather than crashing the view.
+      console.warn(`Unknown job status: ${raw}. Falling back to 'pending'.`);
+      return 'pending';
   }
 };
 

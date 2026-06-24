@@ -8,6 +8,10 @@ import (
 	"sync"
 )
 
+// Package-level pattern state. It is populated exactly once by Init (guarded by
+// initOnce) and only read afterwards, so Sanitize is safe for concurrent use once
+// Init has returned. initErr caches any compilation failure so every later call
+// observes the same result.
 var (
 	literalPatterns []string
 	regexPatterns   []*regexp.Regexp
@@ -15,7 +19,12 @@ var (
 	initErr         error
 )
 
-// Init initializes sanitization patterns from environment variables
+// Init compiles the sanitization patterns from the REMOVE_FROM_CONTENT (literal,
+// comma-separated) and REMOVE_FROM_CONTENT_REGEX (regex, semicolon-separated)
+// environment variables. It is idempotent: the work runs only on the first call
+// and every call returns the same cached error, so it is safe to call repeatedly
+// (e.g. once at startup and again lazily from Sanitize). It returns a non-nil
+// error only when a configured regex fails to compile.
 func Init() error {
 	initOnce.Do(func() {
 		// Parse literal patterns
@@ -42,7 +51,7 @@ func Init() error {
 	return initErr
 }
 
-// parseCommaSeparated splits by comma and trims whitespace
+// parseCommaSeparated splits by comma, trims whitespace, and drops empty fields.
 func parseCommaSeparated(s string) []string {
 	parts := strings.Split(s, ",")
 	result := make([]string, 0, len(parts))
@@ -55,7 +64,8 @@ func parseCommaSeparated(s string) []string {
 	return result
 }
 
-// parseSemicolonSeparated splits by semicolon and trims whitespace
+// parseSemicolonSeparated splits by semicolon, trims whitespace, and drops empty
+// fields. Semicolon (rather than comma) is used so regex patterns may contain commas.
 func parseSemicolonSeparated(s string) []string {
 	parts := strings.Split(s, ";")
 	result := make([]string, 0, len(parts))
@@ -68,7 +78,14 @@ func parseSemicolonSeparated(s string) []string {
 	return result
 }
 
-// Sanitize removes configured patterns from content
+// Sanitize removes every configured literal and regex pattern from content,
+// returning the cleaned string. Literal patterns are applied first, then regex
+// patterns, each replaced with the empty string.
+//
+// It fails closed: if pattern initialization reports an error, Sanitize returns
+// an empty string rather than risk leaking unsanitized (potentially sensitive)
+// content downstream. In practice main calls Init at startup and aborts on a bad
+// pattern, so this path is not reached during normal operation.
 func Sanitize(content string) string {
 	if content == "" {
 		return content

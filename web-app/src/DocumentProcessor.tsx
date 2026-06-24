@@ -318,22 +318,29 @@ const DocumentProcessor: React.FC = () => {
     }
   };
 
-  // Poll for new documents every 500ms when the queue is empty
+  // Poll for new documents while the queue is empty. Depending on the boolean
+  // (rather than the documents array) keeps the interval stable instead of
+  // tearing down and recreating it on every documents change.
+  const queueIsEmpty = documents.length === 0;
   useEffect(() => {
-    if (documents.length === 0) {
-      const interval = setInterval(async () => {
-        setError(null);
-        try {
-          const { data } = await axios.get<Document[]>("./api/documents");
-          setDocuments(data);
-        } catch (err) {
-          console.error("Error reloading documents:", err);
-          setError("Failed to reload documents.");
-        }
-      }, 500);
-      return () => clearInterval(interval);
-    }
-  }, [documents]);
+    if (!queueIsEmpty) return;
+    let inFlight = false;
+    const interval = setInterval(async () => {
+      // Skip this tick if the previous request hasn't resolved yet.
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        const { data } = await axios.get<Document[]>("./api/documents");
+        setDocuments(data);
+      } catch (err) {
+        console.error("Error reloading documents:", err);
+        setError("Failed to reload documents.");
+      } finally {
+        inFlight = false;
+      }
+    }, 3000);
+    return () => clearInterval(interval);
+  }, [queueIsEmpty]);
 
   if (loading) {
     return (

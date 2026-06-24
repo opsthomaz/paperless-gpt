@@ -16,16 +16,24 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
+// ocrPageResultSaveTimeout bounds how long a single page's OCR result may take
+// to persist to the local database, so a slow or stuck DB write can't stall the
+// overall OCR pipeline.
 const ocrPageResultSaveTimeout = 5 * time.Second
 
 // ProcessedDocument represents a document after OCR processing
 type ProcessedDocument struct {
-	ID               int
-	Text             string
-	HOCRStruct       *hocr.HOCR
-	HOCR             string
-	PDFData          []byte
-	ReplacedOriginal bool // true when the original document was successfully deleted and replaced
+	ID               int        // Paperless document ID
+	Text             string     // combined plain-text transcription across all pages
+	HOCRStruct       *hocr.HOCR // parsed hOCR document structure, when the provider supports hOCR
+	HOCR             string     // rendered hOCR HTML, when available
+	PDFData          []byte     // generated searchable PDF bytes, when PDF generation is enabled
+	ReplacedOriginal bool       // true when the original document was successfully deleted and replaced
+	// Partial is true when the OCR output must NOT replace the document's existing
+	// content — because pages were truncated, the text came back empty, or the
+	// vision model appears to have refused. Callers should preserve the existing
+	// content and not mark the document OCR-complete.
+	Partial bool
 }
 
 // HOCRCapable defines an interface for OCR providers that can generate hOCR
@@ -43,6 +51,11 @@ type HOCRCapable interface {
 	ResetHOCR()
 }
 
+// shouldFallbackWholePDF reports whether a whole-PDF OCR failure was caused by
+// the provider rejecting the request as too large or having too many pages. The
+// check is heuristic — it matches substrings of the error text (including HTTP
+// 413 markers) because providers phrase these limits differently — and when it
+// returns true the caller retries the document in per-page "pdf" mode.
 func shouldFallbackWholePDF(err error) bool {
 	if err == nil {
 		return false
@@ -64,11 +77,53 @@ func shouldFallbackWholePDF(err error) bool {
 		strings.Contains(msg, "exceeds the limit")
 }
 
-// ProcessDocumentOCR processes a document through OCR and returns the combined text, hOCR and PDF
+// looksLikeOCRRefusal reports whether the OCR text appears to be a vision-model
+// refusal (e.g. "I cannot transcribe this document") rather than a real
+// transcription. It is intentionally conservative: it only flags short outputs
+// that begin with a known refusal opener, so it won't misclassify a real
+// document that merely contains such a phrase mid-text. When there is no existing
+// content to preserve, it never flags (we take whatever OCR produced).
+func looksLikeOCRRefusal(text, existingContent string) bool {
+	if strings.TrimSpace(existingContent) == "" {
+		return false
+	}
+	t := strings.ToLower(strings.TrimSpace(text))
+	if t == "" || len(t) > 500 {
+		return false
+	}
+	if strings.Contains(t, "transcribe this") || strings.Contains(t, "transcrever este") || strings.Contains(t, "transcrever esta") {
+		return true
+	}
+	refusalOpeners := []string{
+		"i cannot", "i can't", "i'm unable", "i am unable", "i'm sorry", "i am sorry",
+		"sorry, i", "unable to", "i won't", "i will not",
+		"não posso", "nao posso", "não consigo", "nao consigo",
+		"desculpe", "não é possível", "nao e possivel",
+	}
+	for _, opener := range refusalOpeners {
+		if strings.HasPrefix(t, opener) {
+			return true
+		}
+	}
+	return false
+}
+
+// ProcessDocumentOCR runs a document through the configured OCR provider and
+// returns the combined plain text plus, when supported, the hOCR structure and a
+// searchable PDF. The process mode (image, pdf, or whole_pdf) selects how pages
+// are fetched and sent to the provider; a whole_pdf run that trips a provider
+// page/size limit automatically falls back to per-page pdf mode. A quality gate
+// sets ProcessedDocument.Partial when the output is empty, covers fewer pages
+// than the document, or looks like a model refusal, so callers can avoid
+// overwriting existing content. A non-empty jobID ties page-progress updates to
+// an entry in the job store.
 func (app *App) ProcessDocumentOCR(ctx context.Context, documentID int, options OCROptions, jobID string) (*ProcessedDocument, error) {
 	// Validate options for safety
 	if !options.UploadPDF && options.ReplaceOriginal {
 		return nil, fmt.Errorf("invalid OCROptions: cannot set ReplaceOriginal=true when UploadPDF=false")
+	}
+	if app.ocrProvider == nil {
+		return nil, fmt.Errorf("OCR is not enabled: no OCR provider configured (set OCR_PROVIDER / VISION_LLM_PROVIDER)")
 	}
 
 	docLogger := documentLogger(documentID)
@@ -164,12 +219,7 @@ func (app *App) ProcessDocumentOCR(ctx context.Context, documentID int, options 
 	var totalPdfPages int
 	var imagePaths []string
 
-	// Default process mode to app's ocrProcessMode if not set in options
-	processMode = options.ProcessMode
-	if processMode == "" {
-		processMode = app.ocrProcessMode
-	}
-
+	// processMode was already resolved and validated near the top of this function.
 	switch processMode {
 	case "whole_pdf":
 		// Process the entire PDF in one go, skipping the splitting step
@@ -229,11 +279,7 @@ func (app *App) ProcessDocumentOCR(ctx context.Context, documentID int, options 
 		totalPdfPages = pdfPageCount
 
 		if jobID != "" {
-			jobStore.Lock()
-			if job, exists := jobStore.jobs[jobID]; exists {
-				job.TotalPages = totalPdfPages
-			}
-			jobStore.Unlock()
+			jobStore.setTotalPages(jobID, totalPdfPages)
 		}
 
 		// Log the page count information
@@ -269,8 +315,10 @@ func (app *App) ProcessDocumentOCR(ctx context.Context, documentID int, options 
 			ocrTexts = append(ocrTexts, result.Text)
 		}
 	default:
-		// Process pages as images
-		imagePaths, imgPageCount, err := app.Client.DownloadDocumentAsImages(ctx, documentID, pageLimit)
+		// Process pages as images. Assign (not :=) so the outer imagePaths is set
+		// and remains available for PDF generation later in the function.
+		var imgPageCount int
+		imagePaths, imgPageCount, err = app.Client.DownloadDocumentAsImages(ctx, documentID, pageLimit)
 		defer func() {
 			for _, imagePath := range imagePaths {
 				if err := os.Remove(imagePath); err != nil {
@@ -285,11 +333,7 @@ func (app *App) ProcessDocumentOCR(ctx context.Context, documentID int, options 
 		totalPdfPages = imgPageCount
 
 		if jobID != "" {
-			jobStore.Lock()
-			if job, exists := jobStore.jobs[jobID]; exists {
-				job.TotalPages = totalPdfPages
-			}
-			jobStore.Unlock()
+			jobStore.setTotalPages(jobID, totalPdfPages)
 		}
 
 		// Log the page count information
@@ -361,10 +405,30 @@ func (app *App) ProcessDocumentOCR(ctx context.Context, documentID int, options 
 
 	fullText := strings.Join(ocrTexts, "\n\n")
 
+	// Quality gate: never let truncated, empty, or refused OCR output silently
+	// overwrite the document's existing content (e.g. the Paperless/Tesseract text).
+	partial := false
+	trimmedText := strings.TrimSpace(fullText)
+	switch {
+	case trimmedText == "":
+		partial = true
+		docLogger.Warn("OCR produced no usable text; marking result partial and preserving existing content")
+	case totalPdfPages > 0 && len(ocrTexts) < totalPdfPages:
+		partial = true
+		docLogger.WithFields(logrus.Fields{
+			"processed_pages": len(ocrTexts),
+			"total_pages":     totalPdfPages,
+		}).Warn("OCR processed fewer pages than the document has; marking result partial and preserving existing content")
+	case looksLikeOCRRefusal(trimmedText, options.ExistingContent):
+		partial = true
+		docLogger.Warn("OCR output looks like a model refusal; marking result partial and preserving existing content")
+	}
+
 	// Create ProcessedDocument to hold all the results
 	processedDoc := &ProcessedDocument{
-		ID:   documentID,
-		Text: fullText,
+		ID:      documentID,
+		Text:    fullText,
+		Partial: partial,
 	}
 
 	// Generate complete hOCR if we have hOCR capability
@@ -508,7 +572,11 @@ func (app *App) savePDFToFile(_ context.Context, documentID int, pdfData []byte)
 	return nil
 }
 
-// Upload PDF to Paperless
+// uploadProcessedPDF uploads the generated searchable PDF to Paperless-ngx,
+// optionally copying the original document's metadata (title, tags,
+// correspondent and created date) and tagging it OCR-complete. When
+// options.ReplaceOriginal is set it polls until Paperless finishes ingesting the
+// upload, then deletes the original document.
 func (app *App) uploadProcessedPDF(ctx context.Context, documentID int, pdfData []byte, options OCROptions, logger *logrus.Entry) error {
 	// Get the original document metadata
 	originalDoc, err := app.Client.GetDocument(ctx, documentID)
@@ -599,7 +667,9 @@ func (app *App) uploadProcessedPDF(ctx context.Context, documentID int, pdfData 
 
 	// If replacing the original is requested, delete it after upload
 	if options.ReplaceOriginal {
-		// Poll for task completion
+		// Poll for task completion (up to maxRetries * waitTime = 60s) before
+		// deleting the original, so we never remove it while its replacement is
+		// still being ingested.
 		maxRetries := 12
 		waitTime := 5 * time.Second
 

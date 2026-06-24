@@ -19,6 +19,10 @@ import (
 	"github.com/tmc/langchaingo/llms"
 )
 
+// maxTagNameLength bounds the length of an LLM-suggested tag name; anything longer
+// is treated as reasoning text that leaked into the response and is discarded.
+const maxTagNameLength = 64
+
 // getSuggestedCorrespondent generates a suggested correspondent for a document using the LLM
 func (app *App) getSuggestedCorrespondent(ctx context.Context, content string, suggestedTitle string, availableCorrespondents []string, correspondentBlackList []string) (string, error) {
 	likelyLanguage := getLikelyLanguage()
@@ -36,13 +40,13 @@ func (app *App) getSuggestedCorrespondent(ctx context.Context, content string, s
 
 	availableTokens, err := getAvailableTokensForContent(correspondentTemplate, templateData)
 	if err != nil {
-		return "", fmt.Errorf("error calculating available tokens: %v", err)
+		return "", fmt.Errorf("error calculating available tokens: %w", err)
 	}
 
 	// Truncate content if needed
 	truncatedContent, err := truncateContentByTokens(content, availableTokens)
 	if err != nil {
-		return "", fmt.Errorf("error truncating content: %v", err)
+		return "", fmt.Errorf("error truncating content: %w", err)
 	}
 
 	// Execute template with truncated content
@@ -50,7 +54,7 @@ func (app *App) getSuggestedCorrespondent(ctx context.Context, content string, s
 	templateData["Content"] = truncatedContent
 	err = correspondentTemplate.Execute(&promptBuffer, templateData)
 	if err != nil {
-		return "", fmt.Errorf("error executing correspondent template: %v", err)
+		return "", fmt.Errorf("error executing correspondent template: %w", err)
 	}
 
 	prompt := promptBuffer.String()
@@ -67,14 +71,23 @@ func (app *App) getSuggestedCorrespondent(ctx context.Context, content string, s
 		},
 	}, mainLLMCallOptions()...)
 	if err != nil {
-		return "", fmt.Errorf("error getting response from LLM: %v", err)
+		return "", fmt.Errorf("error getting response from LLM: %w", err)
 	}
 
-	response := textsanitize.StripReasoning(strings.TrimSpace(completion.Choices[0].Content))
+	choice, err := firstLLMChoice(completion)
+	if err != nil {
+		return "", err
+	}
+	response := textsanitize.StripReasoning(strings.TrimSpace(choice))
 	return response, nil
 }
 
-// getSuggestedTags generates suggested tags for a document using the LLM
+// getSuggestedTags generates suggested tags for a document using the LLM. It
+// strips paperless-gpt's own control tags from the candidate list, merges the
+// document's original tags into the result, and de-duplicates. When
+// settings.TagsAutoCreate is enabled the raw suggestions are returned as-is (so
+// new tags may be created); otherwise suggestions are filtered down to tags that
+// already exist in availableTags.
 func (app *App) getSuggestedTags(
 	ctx context.Context,
 	content string,
@@ -104,14 +117,14 @@ func (app *App) getSuggestedTags(
 	availableTokens, err := getAvailableTokensForContent(tagTemplate, templateData)
 	if err != nil {
 		logger.Errorf("Error calculating available tokens: %v", err)
-		return nil, fmt.Errorf("error calculating available tokens: %v", err)
+		return nil, fmt.Errorf("error calculating available tokens: %w", err)
 	}
 
 	// Truncate content if needed
 	truncatedContent, err := truncateContentByTokens(content, availableTokens)
 	if err != nil {
 		logger.Errorf("Error truncating content: %v", err)
-		return nil, fmt.Errorf("error truncating content: %v", err)
+		return nil, fmt.Errorf("error truncating content: %w", err)
 	}
 
 	// Execute template with truncated content
@@ -120,7 +133,7 @@ func (app *App) getSuggestedTags(
 	err = tagTemplate.Execute(&promptBuffer, templateData)
 	if err != nil {
 		logger.Errorf("Error executing tag template: %v", err)
-		return nil, fmt.Errorf("error executing tag template: %v", err)
+		return nil, fmt.Errorf("error executing tag template: %w", err)
 	}
 
 	prompt := promptBuffer.String()
@@ -138,14 +151,31 @@ func (app *App) getSuggestedTags(
 	}, mainLLMCallOptions()...)
 	if err != nil {
 		logger.Errorf("Error getting response from LLM: %v", err)
-		return nil, fmt.Errorf("error getting response from LLM: %v", err)
+		return nil, fmt.Errorf("error getting response from LLM: %w", err)
 	}
 
-	response := textsanitize.StripReasoning(completion.Choices[0].Content)
+	choice, err := firstLLMChoice(completion)
+	if err != nil {
+		return nil, err
+	}
+	response := textsanitize.StripReasoning(choice)
 
-	suggestedTags := strings.Split(response, ",")
-	for i, tag := range suggestedTags {
-		suggestedTags[i] = strings.TrimSpace(tag)
+	// Split the comma-separated response and discard malformed entries. A tag with
+	// a line break or an absurdly long name is almost always reasoning text that
+	// leaked into the response rather than a real tag (the comma-split otherwise
+	// turns such prose into junk tag names).
+	rawTags := strings.Split(response, ",")
+	suggestedTags := make([]string, 0, len(rawTags))
+	for _, tag := range rawTags {
+		tag = strings.TrimSpace(tag)
+		if tag == "" {
+			continue
+		}
+		if strings.ContainsAny(tag, "\n\r") || len([]rune(tag)) > maxTagNameLength {
+			logger.Warnf("Discarding malformed suggested tag: %q", tag)
+			continue
+		}
+		suggestedTags = append(suggestedTags, tag)
 	}
 
 	// append the original tags to the suggested tags
@@ -177,7 +207,10 @@ func (app *App) getSuggestedTags(
 	return filteredTags, nil
 }
 
-// getSuggestedDocumentType generates a suggested document type for a document using the LLM
+// getSuggestedDocumentType generates a suggested document type for a document
+// using the LLM. If the response matches an existing type (case-insensitively)
+// the canonical name from availableDocumentTypes is returned; otherwise the raw
+// suggestion is returned unchanged so the caller can create it.
 func (app *App) getSuggestedDocumentType(
 	ctx context.Context,
 	content string,
@@ -199,14 +232,14 @@ func (app *App) getSuggestedDocumentType(
 	availableTokens, err := getAvailableTokensForContent(documentTypeTemplate, templateData)
 	if err != nil {
 		logger.Errorf("Error calculating available tokens: %v", err)
-		return "", fmt.Errorf("error calculating available tokens: %v", err)
+		return "", fmt.Errorf("error calculating available tokens: %w", err)
 	}
 
 	// Truncate content if needed
 	truncatedContent, err := truncateContentByTokens(content, availableTokens)
 	if err != nil {
 		logger.Errorf("Error truncating content: %v", err)
-		return "", fmt.Errorf("error truncating content: %v", err)
+		return "", fmt.Errorf("error truncating content: %w", err)
 	}
 
 	// Execute template with truncated content
@@ -215,7 +248,7 @@ func (app *App) getSuggestedDocumentType(
 	err = documentTypeTemplate.Execute(&promptBuffer, templateData)
 	if err != nil {
 		logger.Errorf("Error executing document type template: %v", err)
-		return "", fmt.Errorf("error executing document type template: %v", err)
+		return "", fmt.Errorf("error executing document type template: %w", err)
 	}
 
 	prompt := promptBuffer.String()
@@ -233,10 +266,14 @@ func (app *App) getSuggestedDocumentType(
 	}, mainLLMCallOptions()...)
 	if err != nil {
 		logger.Errorf("Error getting response from LLM: %v", err)
-		return "", fmt.Errorf("error getting response from LLM: %v", err)
+		return "", fmt.Errorf("error getting response from LLM: %w", err)
 	}
 
-	response := strings.TrimSpace(textsanitize.StripReasoning(completion.Choices[0].Content))
+	choice, err := firstLLMChoice(completion)
+	if err != nil {
+		return "", err
+	}
+	response := strings.TrimSpace(textsanitize.StripReasoning(choice))
 
 	// Validate that the response is in the available document types list
 	for _, docType := range availableDocumentTypes {
@@ -285,14 +322,14 @@ func (app *App) getSuggestedTitle(ctx context.Context, documentID int, content s
 	availableTokens, err := getAvailableTokensForContent(titleTemplate, templateData)
 	if err != nil {
 		logger.Errorf("Error calculating available tokens: %v", err)
-		return "", fmt.Errorf("error calculating available tokens: %v", err)
+		return "", fmt.Errorf("error calculating available tokens: %w", err)
 	}
 
 	// Truncate content if needed
 	truncatedContent, err := truncateContentByTokens(content, availableTokens)
 	if err != nil {
 		logger.Errorf("Error truncating content: %v", err)
-		return "", fmt.Errorf("error truncating content: %v", err)
+		return "", fmt.Errorf("error truncating content: %w", err)
 	}
 
 	// Execute template with truncated content
@@ -301,7 +338,7 @@ func (app *App) getSuggestedTitle(ctx context.Context, documentID int, content s
 	err = titleTemplate.Execute(&promptBuffer, templateData)
 
 	if err != nil {
-		return "", fmt.Errorf("error executing title template: %v", err)
+		return "", fmt.Errorf("error executing title template: %w", err)
 	}
 
 	prompt := promptBuffer.String()
@@ -318,9 +355,13 @@ func (app *App) getSuggestedTitle(ctx context.Context, documentID int, content s
 		},
 	}, mainLLMCallOptions()...)
 	if err != nil {
-		return "", fmt.Errorf("error getting response from LLM: %v", err)
+		return "", fmt.Errorf("error getting response from LLM: %w", err)
 	}
-	result := textsanitize.StripReasoning(completion.Choices[0].Content)
+	choice, err := firstLLMChoice(completion)
+	if err != nil {
+		return "", err
+	}
+	result := textsanitize.StripReasoning(choice)
 	return strings.TrimSpace(strings.Trim(result, "\"")), nil
 }
 
@@ -341,14 +382,14 @@ func (app *App) getSuggestedCreatedDate(ctx context.Context, content string, log
 	availableTokens, err := getAvailableTokensForContent(createdDateTemplate, templateData)
 	if err != nil {
 		logger.Errorf("Error calculating available tokens: %v", err)
-		return "", fmt.Errorf("error calculating available tokens: %v", err)
+		return "", fmt.Errorf("error calculating available tokens: %w", err)
 	}
 
 	// Truncate content if needed
 	truncatedContent, err := truncateContentByTokens(content, availableTokens)
 	if err != nil {
 		logger.Errorf("Error truncating content: %v", err)
-		return "", fmt.Errorf("error truncating content: %v", err)
+		return "", fmt.Errorf("error truncating content: %w", err)
 	}
 
 	// Execute template with truncated content
@@ -357,7 +398,7 @@ func (app *App) getSuggestedCreatedDate(ctx context.Context, content string, log
 	err = createdDateTemplate.Execute(&promptBuffer, templateData)
 
 	if err != nil {
-		return "", fmt.Errorf("error executing createdDate template: %v", err)
+		return "", fmt.Errorf("error executing createdDate template: %w", err)
 	}
 
 	prompt := promptBuffer.String()
@@ -374,9 +415,13 @@ func (app *App) getSuggestedCreatedDate(ctx context.Context, content string, log
 		},
 	}, mainLLMCallOptions()...)
 	if err != nil {
-		return "", fmt.Errorf("error getting response from LLM: %v", err)
+		return "", fmt.Errorf("error getting response from LLM: %w", err)
 	}
-	result := textsanitize.StripReasoning(completion.Choices[0].Content)
+	choice, err := firstLLMChoice(completion)
+	if err != nil {
+		return "", err
+	}
+	result := textsanitize.StripReasoning(choice)
 	return strings.TrimSpace(strings.Trim(result, "\"")), nil
 }
 
@@ -395,20 +440,20 @@ func (app *App) getSuggestedSummary(ctx context.Context, content string, title s
 	availableTokens, err := getAvailableTokensForContent(summaryTemplate, templateData)
 	if err != nil {
 		logger.Errorf("Error calculating available tokens: %v", err)
-		return "", fmt.Errorf("error calculating available tokens: %v", err)
+		return "", fmt.Errorf("error calculating available tokens: %w", err)
 	}
 
 	truncatedContent, err := truncateContentByTokens(content, availableTokens)
 	if err != nil {
 		logger.Errorf("Error truncating content: %v", err)
-		return "", fmt.Errorf("error truncating content: %v", err)
+		return "", fmt.Errorf("error truncating content: %w", err)
 	}
 
 	var promptBuffer bytes.Buffer
 	templateData["Content"] = truncatedContent
 	err = summaryTemplate.Execute(&promptBuffer, templateData)
 	if err != nil {
-		return "", fmt.Errorf("error executing summary template: %v", err)
+		return "", fmt.Errorf("error executing summary template: %w", err)
 	}
 
 	prompt := promptBuffer.String()
@@ -425,9 +470,13 @@ func (app *App) getSuggestedSummary(ctx context.Context, content string, title s
 		},
 	}, mainLLMCallOptions()...)
 	if err != nil {
-		return "", fmt.Errorf("error getting response from LLM: %v", err)
+		return "", fmt.Errorf("error getting response from LLM: %w", err)
 	}
-	result := textsanitize.StripReasoning(completion.Choices[0].Content)
+	choice, err := firstLLMChoice(completion)
+	if err != nil {
+		return "", err
+	}
+	result := textsanitize.StripReasoning(choice)
 	return strings.TrimSpace(strings.Trim(result, "\"")), nil
 }
 
@@ -436,7 +485,7 @@ func (app *App) getSuggestedCustomFields(ctx context.Context, doc Document, sele
 	// Fetch all available custom fields
 	allCustomFields, err := app.Client.GetCustomFields(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("error fetching all custom fields: %v", err)
+		return nil, fmt.Errorf("error fetching all custom fields: %w", err)
 	}
 
 	// Filter to get only the selected custom fields
@@ -476,19 +525,19 @@ func (app *App) getSuggestedCustomFields(ctx context.Context, doc Document, sele
 
 	availableTokens, err := getAvailableTokensForContent(customFieldTemplate, templateData)
 	if err != nil {
-		return nil, fmt.Errorf("error calculating available tokens for custom fields: %v", err)
+		return nil, fmt.Errorf("error calculating available tokens for custom fields: %w", err)
 	}
 
 	truncatedContent, err := truncateContentByTokens(sanitize.Sanitize(doc.Content), availableTokens)
 	if err != nil {
-		return nil, fmt.Errorf("error truncating content for custom fields: %v", err)
+		return nil, fmt.Errorf("error truncating content for custom fields: %w", err)
 	}
 
 	var promptBuffer bytes.Buffer
 	templateData["Content"] = truncatedContent
 	err = customFieldTemplate.Execute(&promptBuffer, templateData)
 	if err != nil {
-		return nil, fmt.Errorf("error executing custom field template: %v", err)
+		return nil, fmt.Errorf("error executing custom field template: %w", err)
 	}
 
 	prompt := promptBuffer.String()
@@ -503,10 +552,14 @@ func (app *App) getSuggestedCustomFields(ctx context.Context, doc Document, sele
 		},
 	}, mainLLMCallOptions()...)
 	if err != nil {
-		return nil, fmt.Errorf("error getting response from LLM for custom fields: %v", err)
+		return nil, fmt.Errorf("error getting response from LLM for custom fields: %w", err)
 	}
 
-	response := textsanitize.StripReasoning(completion.Choices[0].Content)
+	choice, err := firstLLMChoice(completion)
+	if err != nil {
+		return nil, err
+	}
+	response := textsanitize.StripReasoning(choice)
 	response = stripMarkdown(response)
 	logger.Debugf("LLM response for custom fields: %s", response)
 
@@ -550,12 +603,16 @@ func (app *App) getSuggestedCustomFields(ctx context.Context, doc Document, sele
 	return finalSuggestedFields, nil
 }
 
-// generateDocumentSuggestions generates suggestions for a set of documents
+// generateDocumentSuggestions generates suggestions for a set of documents. Each
+// document is processed concurrently in its own goroutine, with results and errors
+// collected under a mutex. Documents that fail are logged and skipped while the
+// successful suggestions are still returned; only when every document fails is an
+// error returned (the first one encountered).
 func (app *App) generateDocumentSuggestions(ctx context.Context, suggestionRequest GenerateSuggestionsRequest, logger *logrus.Entry) ([]DocumentSuggestion, error) {
 	// Fetch all available tags from paperless-ngx
 	availableTagsMap, err := app.Client.GetAllTags(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("failed to fetch available tags: %v", err)
+		return nil, fmt.Errorf("failed to fetch available tags: %w", err)
 	}
 
 	// Prepare a list of tag names
@@ -567,10 +624,10 @@ func (app *App) generateDocumentSuggestions(ctx context.Context, suggestionReque
 		availableTagNames = append(availableTagNames, tagName)
 	}
 
-	// Prepare a list of document correspodents
+	// Prepare a list of document correspondents
 	availableCorrespondentsMap, err := app.Client.GetAllCorrespondents(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("failed to fetch available correspondents: %v", err)
+		return nil, fmt.Errorf("failed to fetch available correspondents: %w", err)
 	}
 
 	// Prepare a list of correspondent names
@@ -582,7 +639,7 @@ func (app *App) generateDocumentSuggestions(ctx context.Context, suggestionReque
 	// Fetch all available document types from paperless-ngx
 	availableDocumentTypes, err := app.Client.GetAllDocumentTypes(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("failed to fetch available document types: %v", err)
+		return nil, fmt.Errorf("failed to fetch available document types: %w", err)
 	}
 
 	// Prepare a list of document type names
@@ -621,7 +678,7 @@ func (app *App) generateDocumentSuggestions(ctx context.Context, suggestionReque
 				suggestedTitle, err = app.getSuggestedTitle(ctx, doc.ID, content, suggestedTitle, docLogger)
 				if err != nil {
 					mu.Lock()
-					errorsList = append(errorsList, fmt.Errorf("Document %d: %v", documentID, err))
+					errorsList = append(errorsList, fmt.Errorf("Document %d: %w", documentID, err))
 					mu.Unlock()
 					docLogger.Errorf("Error processing document %d: %v", documentID, err)
 					return
@@ -632,7 +689,7 @@ func (app *App) generateDocumentSuggestions(ctx context.Context, suggestionReque
 				suggestedTags, err = app.getSuggestedTags(ctx, content, suggestedTitle, availableTagNames, doc.Tags, docLogger)
 				if err != nil {
 					mu.Lock()
-					errorsList = append(errorsList, fmt.Errorf("Document %d: %v", documentID, err))
+					errorsList = append(errorsList, fmt.Errorf("Document %d: %w", documentID, err))
 					mu.Unlock()
 					logger.Errorf("Error generating tags for document %d: %v", documentID, err)
 					return
@@ -643,7 +700,7 @@ func (app *App) generateDocumentSuggestions(ctx context.Context, suggestionReque
 				suggestedCorrespondent, err = app.getSuggestedCorrespondent(ctx, content, suggestedTitle, availableCorrespondentNames, correspondentBlackList)
 				if err != nil {
 					mu.Lock()
-					errorsList = append(errorsList, fmt.Errorf("Document %d: %v", documentID, err))
+					errorsList = append(errorsList, fmt.Errorf("Document %d: %w", documentID, err))
 					mu.Unlock()
 					log.Errorf("Error generating correspondents for document %d: %v", documentID, err)
 					return
@@ -657,7 +714,7 @@ func (app *App) generateDocumentSuggestions(ctx context.Context, suggestionReque
 					suggestedDocumentType, err = app.getSuggestedDocumentType(ctx, content, suggestedTitle, availableDocumentTypeNames, docLogger)
 					if err != nil {
 						mu.Lock()
-						errorsList = append(errorsList, fmt.Errorf("Document %d: %v", documentID, err))
+						errorsList = append(errorsList, fmt.Errorf("Document %d: %w", documentID, err))
 						mu.Unlock()
 						log.Errorf("Error generating document type for document %d: %v", documentID, err)
 						return
@@ -669,7 +726,7 @@ func (app *App) generateDocumentSuggestions(ctx context.Context, suggestionReque
 				suggestedCreatedDate, err = app.getSuggestedCreatedDate(ctx, content, docLogger)
 				if err != nil {
 					mu.Lock()
-					errorsList = append(errorsList, fmt.Errorf("Document %d: %v", documentID, err))
+					errorsList = append(errorsList, fmt.Errorf("Document %d: %w", documentID, err))
 					mu.Unlock()
 					log.Errorf("Error generating createdDate for document %d: %v", documentID, err)
 					return
@@ -687,7 +744,7 @@ func (app *App) generateDocumentSuggestions(ctx context.Context, suggestionReque
 					suggestedCustomFields, err = app.getSuggestedCustomFields(ctx, doc, selectedIDs, docLogger)
 					if err != nil {
 						mu.Lock()
-						errorsList = append(errorsList, fmt.Errorf("Document %d: %v", documentID, err))
+						errorsList = append(errorsList, fmt.Errorf("Document %d: %w", documentID, err))
 						mu.Unlock()
 						log.Errorf("Error generating custom fields for document %d: %v", documentID, err)
 						return
@@ -699,7 +756,7 @@ func (app *App) generateDocumentSuggestions(ctx context.Context, suggestionReque
 				suggestedSummary, err = app.getSuggestedSummary(ctx, content, suggestedTitle, docLogger)
 				if err != nil {
 					mu.Lock()
-					errorsList = append(errorsList, fmt.Errorf("Document %d: %v", documentID, err))
+					errorsList = append(errorsList, fmt.Errorf("Document %d: %w", documentID, err))
 					mu.Unlock()
 					log.Errorf("Error generating summary for document %d: %v", documentID, err)
 					return
@@ -782,8 +839,15 @@ func (app *App) generateDocumentSuggestions(ctx context.Context, suggestionReque
 
 	wg.Wait()
 
+	// Return whatever succeeded. If every document failed, surface the first error;
+	// otherwise log the partial failures so one bad document doesn't discard the
+	// suggestions generated for all the others.
 	if len(errorsList) > 0 {
-		return nil, errorsList[0] // Return the first error encountered
+		if len(documentSuggestions) == 0 {
+			return nil, errorsList[0]
+		}
+		logger.Warnf("%d document(s) failed during suggestion generation; returning %d successful suggestion(s). First error: %v",
+			len(errorsList), len(documentSuggestions), errorsList[0])
 	}
 
 	return documentSuggestions, nil
@@ -794,12 +858,28 @@ func getTodayDate() string {
 	return time.Now().Format("2006-01-02")
 }
 
-// stripMarkdown removes the markdown code block from the content.
+// firstLLMChoice safely extracts the first choice's content. An empty Choices
+// slice is possible (content-filter / safety stop, or a provider quirk) and
+// indexing it would panic inside a worker goroutine and crash the process.
+func firstLLMChoice(completion *llms.ContentResponse) (string, error) {
+	if completion == nil || len(completion.Choices) == 0 {
+		return "", fmt.Errorf("LLM returned no choices")
+	}
+	return completion.Choices[0].Content, nil
+}
+
+// stripMarkdown removes a surrounding markdown code fence (```json, ```, etc.)
+// from the content if present, regardless of the language tag used.
 func stripMarkdown(content string) string {
-	// Remove markdown code block
-	if strings.HasPrefix(content, "```json") {
-		content = strings.TrimPrefix(content, "```json")
-		content = strings.TrimSuffix(content, "```")
+	content = strings.TrimSpace(content)
+	if strings.HasPrefix(content, "```") {
+		// Drop the opening fence line (which may carry a language tag like ```json).
+		if idx := strings.IndexByte(content, '\n'); idx != -1 {
+			content = content[idx+1:]
+		} else {
+			content = strings.TrimPrefix(content, "```")
+		}
+		content = strings.TrimSuffix(strings.TrimSpace(content), "```")
 	}
 	return strings.TrimSpace(content)
 }

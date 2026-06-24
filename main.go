@@ -3,9 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
+	"os/signal"
+	"paperless-gpt/internal/anthropicllm"
+	"paperless-gpt/internal/claudecode"
 	"paperless-gpt/ocr"
 	"paperless-gpt/sanitize"
 	"path/filepath"
@@ -13,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"text/template"
 	"time"
 
@@ -23,7 +28,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/sirupsen/logrus"
 	"github.com/tmc/langchaingo/llms"
-	"github.com/tmc/langchaingo/llms/anthropic"
 	"github.com/tmc/langchaingo/llms/mistral"
 	"github.com/tmc/langchaingo/llms/ollama"
 	"github.com/tmc/langchaingo/llms/openai"
@@ -31,6 +35,14 @@ import (
 	"golang.org/x/text/language"
 	"gorm.io/gorm"
 )
+
+// maxAPIBodyBytes caps the size of request bodies accepted by the /api endpoints
+// to avoid memory exhaustion from oversized JSON payloads.
+const maxAPIBodyBytes = 10 << 20 // 10 MiB
+
+// defaultJPEGQuality is the JPEG quality used to render PDF pages for vision OCR
+// when IMAGE_JPEG_QUALITY is unset.
+const defaultJPEGQuality = 85
 
 // Global Variables and Constants
 var (
@@ -74,6 +86,7 @@ var (
 	imageMaxTotalPixels           int // Will be read from IMAGE_MAX_TOTAL_PIXELS
 	imageMaxRenderDPI             int // Will be read from IMAGE_MAX_RENDER_DPI
 	imageMaxFileBytes             int // Will be read from IMAGE_MAX_FILE_BYTES
+	imageJPEGQuality              int // Will be read from IMAGE_JPEG_QUALITY (1-100)
 	createLocalHOCR               = os.Getenv("CREATE_LOCAL_HOCR") == "true"
 	createLocalPDF                = os.Getenv("CREATE_LOCAL_PDF") == "true"
 	localHOCRPath                 = os.Getenv("LOCAL_HOCR_PATH")
@@ -122,12 +135,12 @@ func refreshCustomFieldsCache(client ClientInterface) {
 	log.Infof("Successfully refreshed custom fields cache with %d fields.", len(fields))
 }
 
-// App struct to hold dependencies
+// App holds the shared dependencies and OCR-related configuration assembled in
+// main() and passed to the HTTP handlers and background workers.
 type App struct {
 	Client             ClientInterface
 	Database           *gorm.DB
 	LLM                llms.Model
-	VisionLLM          llms.Model
 	ocrProvider        ocr.Provider      // OCR provider interface
 	ocrProcessMode     string            // OCR processing mode: "image" (default), "pdf" or "whole_pdf"
 	docProcessor       DocumentProcessor // Optional: Can be used for mocking
@@ -143,9 +156,14 @@ type App struct {
 	pdfSkipExistingOCR bool              // Whether to skip processing PDFs that already have OCR detected
 }
 
+// main wires up the application: it validates configuration, initializes the
+// logger, Paperless client, database, templates, LLM and OCR providers, starts
+// the background tasks and OCR worker pool, then serves the HTTP API and frontend
+// until a shutdown signal triggers a graceful drain.
 func main() {
-	// Context for proper control of background-thread
-	ctx, cancel := context.WithCancel(context.Background())
+	// Context for proper control of background threads, cancelled on SIGINT/SIGTERM
+	// so a `docker stop` drains cleanly instead of killing work mid-flight.
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
 	// Validate Environment Variables
@@ -206,9 +224,9 @@ func main() {
 		log.Fatalf("Failed to create LLM client: %v", err)
 	}
 
-	// Initialize Vision LLM
-	visionLlm, err := createVisionLLM()
-	if err != nil {
+	// Validate the vision LLM configuration early. The OCR pipeline builds its own
+	// provider via ocr.NewProvider, so this is purely a fail-fast startup check.
+	if _, err := createVisionLLM(); err != nil {
 		log.Fatalf("Failed to create Vision LLM client: %v", err)
 	}
 
@@ -339,7 +357,6 @@ func main() {
 		Client:             client,
 		Database:           database,
 		LLM:                llm,
-		VisionLLM:          visionLlm,
 		ocrProvider:        ocrProvider,
 		ocrProcessMode:     ocrProcessMode,
 		docProcessor:       nil, // App itself implements DocumentProcessor
@@ -378,6 +395,12 @@ func main() {
 
 	// API routes
 	api := router.Group("/api")
+	// Cap request bodies so unauthenticated/abusive callers can't exhaust memory
+	// with arbitrarily large JSON payloads (the JSON endpoints read the body fully).
+	api.Use(func(c *gin.Context) {
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxAPIBodyBytes)
+		c.Next()
+	})
 	{
 		api.GET("/documents", app.documentsHandler)
 		// http://localhost:8080/api/documents/544
@@ -491,12 +514,40 @@ func main() {
 	if listenInterface == "" {
 		listenInterface = ":8080"
 	}
-	log.Infoln("Server started on interface", listenInterface)
-	if err := router.Run(listenInterface); err != nil {
-		log.Fatalf("Failed to run server: %v", err)
+
+	srv := &http.Server{
+		Addr:    listenInterface,
+		Handler: router,
 	}
+
+	// Run the HTTP server in a goroutine so main can wait for a shutdown signal.
+	serverErr := make(chan error, 1)
+	go func() {
+		log.Infoln("Server started on interface", listenInterface)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serverErr <- err
+		}
+	}()
+
+	// Wait for a fatal server error or a shutdown signal (ctx cancelled by
+	// SIGINT/SIGTERM). On signal, gracefully drain in-flight requests.
+	select {
+	case err := <-serverErr:
+		log.Fatalf("Failed to run server: %v", err)
+	case <-ctx.Done():
+		log.Info("Shutdown signal received, stopping server...")
+	}
+
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer shutdownCancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		log.Warnf("Graceful shutdown timed out: %v", err)
+	}
+	log.Info("Server stopped")
 }
 
+// printVersion prints the startup banner together with the build-time version
+// metadata (see version.go) and the Go runtime/platform details.
 func printVersion() {
 	cyan := color.New(color.FgCyan).SprintFunc()
 	yellow := color.New(color.FgYellow).SprintFunc()
@@ -520,6 +571,9 @@ func printVersion() {
 	fmt.Println()
 }
 
+// initLogger configures the global logrus logger from the LOG_LEVEL env var
+// (debug/info/warn/error, defaulting to info). An unrecognized non-empty value
+// is fatal.
 func initLogger() {
 	switch logLevel {
 	case "debug":
@@ -542,6 +596,7 @@ func initLogger() {
 	})
 }
 
+// isOcrEnabled reports whether an OCR provider was successfully initialized.
 func (app *App) isOcrEnabled() bool {
 	return app.ocrProvider != nil
 }
@@ -555,6 +610,7 @@ func validateOCRProviderModeCompatibility(provider, mode, visionProvider string)
 		"google_docai": {"image", "pdf", "whole_pdf"}, // Google Document AI supports all modes
 		"mistral_ocr":  {"image", "pdf", "whole_pdf"}, // Mistral OCR supports all modes
 		"docling":      {"image", "pdf", "whole_pdf"}, // Docling supports image and PDF modes
+		"ios_ocr":      {"image"},                     // iOS-OCR-Server only supports image mode
 	}
 
 	// Google Gemini API natively handles PDF documents
@@ -605,7 +661,13 @@ func ensureSystemTagsExist(ctx context.Context, client *PaperlessClient) {
 	}
 }
 
-// validateOrDefaultEnvVars ensures all necessary environment variables are set
+// validateOrDefaultEnvVars validates the runtime configuration and fills in
+// defaults. It is the central environment-parsing routine: it applies fallback
+// values for the system tags, enforces the required Paperless/LLM settings,
+// validates provider-specific requirements (Azure, Docling, Mistral, Anthropic,
+// OpenAI), normalizes the OCR processing mode, and parses the numeric token and
+// image-processing limits. Missing required variables or invalid values are
+// fatal (log.Fatal), aborting startup.
 func validateOrDefaultEnvVars() {
 
 	if manualTag == "" {
@@ -647,12 +709,13 @@ func validateOrDefaultEnvVars() {
 		visionLlmProvider != "ollama" &&
 		visionLlmProvider != "mistral" &&
 		visionLlmProvider != "googleai" &&
-		visionLlmProvider != "anthropic" {
+		visionLlmProvider != "anthropic" &&
+		visionLlmProvider != "claudecode" {
 
-		log.Fatal("Please set the VISION_LLM_PROVIDER environment variable to 'openai', 'ollama', 'googleai', 'mistral' or 'anthropic'.")
+		log.Fatal("Please set the VISION_LLM_PROVIDER environment variable to 'openai', 'ollama', 'googleai', 'mistral', 'anthropic' or 'claudecode'.")
 	}
-	if llmProvider != "openai" && llmProvider != "ollama" && llmProvider != "googleai" && llmProvider != "mistral" && llmProvider != "anthropic" {
-		log.Fatal("Please set the LLM_PROVIDER environment variable to 'openai', 'ollama', 'googleai', 'mistral' or 'anthropic'.")
+	if llmProvider != "openai" && llmProvider != "ollama" && llmProvider != "googleai" && llmProvider != "mistral" && llmProvider != "anthropic" && llmProvider != "claudecode" {
+		log.Fatal("Please set the LLM_PROVIDER environment variable to 'openai', 'ollama', 'googleai', 'mistral', 'anthropic' or 'claudecode'.")
 	}
 
 	// Validate OCR provider if set
@@ -771,6 +834,21 @@ func validateOrDefaultEnvVars() {
 		}
 	}
 
+	// JPEG quality used when rendering PDF pages to images for vision OCR.
+	// Default 85 (crisp text, low artifacts); valid range 1-100.
+	if raw := os.Getenv("IMAGE_JPEG_QUALITY"); raw == "" {
+		imageJPEGQuality = defaultJPEGQuality
+	} else {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil {
+			log.Fatalf("Invalid IMAGE_JPEG_QUALITY value: %v", err)
+		}
+		if parsed < 1 || parsed > 100 {
+			log.Fatalf("IMAGE_JPEG_QUALITY must be between 1 and 100, got %d", parsed)
+		}
+		imageJPEGQuality = parsed
+	}
+
 	// Set default for hOCR output path
 	if localHOCRPath == "" && createLocalHOCR {
 		localHOCRPath = "/app/hocr"
@@ -862,14 +940,12 @@ func loadTemplates() error {
 	promptsDir := "prompts"
 	defaultPromptsDir := "default_prompts"
 
-	// Ensure directories exist
+	// Ensure the user prompts directory exists; templates are copied into it from
+	// defaults on first run. defaultPromptsDir ships with the application (see the
+	// Dockerfile COPY) and is only read from, so it is deliberately not created here.
 	if err := os.MkdirAll(promptsDir, os.ModePerm); err != nil {
 		return fmt.Errorf("failed to create prompts directory: %w", err)
 	}
-	// The check for default_prompts is now part of the feedback, so we can remove the creation here.
-	// if err := os.MkdirAll(defaultPromptsDir, os.ModePerm); err != nil {
-	// 	return fmt.Errorf("failed to create default_prompts directory: %w", err)
-	// }
 
 	// Helper function to load a single template
 	loadTemplate := func(name string) (*template.Template, error) {
@@ -894,8 +970,10 @@ func loadTemplates() error {
 			return nil, fmt.Errorf("failed to read prompt '%s': %w", name, err)
 		}
 
-		// Parse and return the template
-		tmpl, err := template.New(name).Funcs(sprig.FuncMap()).Parse(string(content))
+		// Parse and return the template. HermeticTxtFuncMap strips host-introspection
+		// helpers (env, expandenv, getHostByName, …) so user-supplied prompt templates
+		// cannot read process env vars such as ANTHROPIC_API_KEY / PAPERLESS_API_TOKEN.
+		tmpl, err := template.New(name).Funcs(sprig.HermeticTxtFuncMap()).Parse(string(content))
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse template '%s': %w", name, err)
 		}
@@ -1063,27 +1141,30 @@ func createLLM() (llms.Model, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to create GoogleAI provider: %w", err)
 		}
-		return provider, nil
+		// Apply rate limiting / retry like every other text provider (the vision
+		// googleai path is already wrapped; this text path was the lone exception).
+		return NewRateLimitedLLM(provider, getRateLimitConfig(false)), nil
 	case "anthropic":
-		apiKey := os.Getenv("ANTHROPIC_API_KEY")
-		if apiKey == "" {
-			return nil, fmt.Errorf("ANTHROPIC_API_KEY is not set")
-		}
-		llm, err := anthropic.New(
-			anthropic.WithModel(llmModel),
-			anthropic.WithToken(apiKey),
-		)
+		// Native Anthropic provider (official SDK) — langchaingo's bundled client
+		// always sends "temperature", which Opus 4.7/4.8 reject with HTTP 400.
+		provider, err := anthropicllm.New(llmModel, os.Getenv("ANTHROPIC_API_KEY"))
 		if err != nil {
 			return nil, err
 		}
-
 		// Apply rate limiting with isVision=false
-		return NewRateLimitedLLM(llm, getRateLimitConfig(false)), nil
+		return NewRateLimitedLLM(provider, getRateLimitConfig(false)), nil
+	case "claudecode":
+		// Drives the Claude Code CLI (subscription-authed). High per-call overhead;
+		// see internal/claudecode. No API key needed. Model comes from LLM_MODEL.
+		return NewRateLimitedLLM(claudecode.NewFromEnv(llmModel), getRateLimitConfig(false)), nil
 	default:
-		return nil, fmt.Errorf("unsupported LLM provider: %s (supported: openai, ollama, mistral, googleai, anthropic)", llmProvider)
+		return nil, fmt.Errorf("unsupported LLM provider: %s (supported: openai, ollama, mistral, googleai, anthropic, claudecode)", llmProvider)
 	}
 }
 
+// createVisionLLM creates the rate-limited vision LLM client for the configured
+// VISION_LLM_PROVIDER. When the provider is unset/unrecognized it returns
+// (nil, nil), signalling that vision is not enabled.
 func createVisionLLM() (llms.Model, error) {
 	switch strings.ToLower(visionLlmProvider) {
 	case "mistral":
@@ -1164,26 +1245,27 @@ func createVisionLLM() (llms.Model, error) {
 		// Apply rate limiting with isVision=true
 		return NewRateLimitedLLM(provider, getRateLimitConfig(true)), nil
 	case "anthropic":
-		apiKey := os.Getenv("ANTHROPIC_API_KEY")
-		if apiKey == "" {
-			return nil, fmt.Errorf("ANTHROPIC_API_KEY is not set")
-		}
-		llm, err := anthropic.New(
-			anthropic.WithModel(visionLlmModel),
-			anthropic.WithToken(apiKey),
-		)
+		// Native Anthropic provider (official SDK) — see createLLM for rationale.
+		provider, err := anthropicllm.New(visionLlmModel, os.Getenv("ANTHROPIC_API_KEY"))
 		if err != nil {
 			return nil, err
 		}
-
 		// Apply rate limiting with isVision=true
-		return NewRateLimitedLLM(llm, getRateLimitConfig(true)), nil
+		return NewRateLimitedLLM(provider, getRateLimitConfig(true)), nil
+	case "claudecode":
+		// Drives the Claude Code CLI (subscription-authed) for vision OCR. See
+		// createLLM. Model comes from VISION_LLM_MODEL (independent of the text path).
+		return NewRateLimitedLLM(claudecode.NewFromEnv(visionLlmModel), getRateLimitConfig(true)), nil
 	default:
 		log.Infoln("Vision LLM not enabled")
 		return nil, nil
 	}
 }
 
+// resolveOpenAIToken resolves the token used for the OpenAI-compatible client.
+// A non-empty apiKey is always preferred. When no key is set and requireAPIKey is
+// false, a non-empty baseURL (a self-hosted / OpenAI-compatible endpoint) yields
+// the placeholder token "local-key"; otherwise a missing key is an error.
 func resolveOpenAIToken(apiKey string, baseURL string, requireAPIKey bool) (string, error) {
 	if apiKey != "" {
 		return apiKey, nil
@@ -1197,6 +1279,9 @@ func resolveOpenAIToken(apiKey string, baseURL string, requireAPIKey bool) (stri
 	return "", fmt.Errorf("OpenAI API key is not set")
 }
 
+// resolveVisionOllamaHost picks the Ollama host for vision requests, preferring
+// the most specific variable: VISION_OLLAMA_HOST, then VISION_LLM_HOST, then the
+// shared OLLAMA_HOST, falling back to the local default at 127.0.0.1:11434.
 func resolveVisionOllamaHost() string {
 	if host := os.Getenv("VISION_OLLAMA_HOST"); host != "" {
 		return host
@@ -1210,6 +1295,10 @@ func resolveVisionOllamaHost() string {
 	return "http://127.0.0.1:11434"
 }
 
+// createCustomHTTPClient returns an *http.Client whose transport injects the
+// "X-Title: paperless-gpt" header on every request (used for OpenRouter-style
+// attribution). It intentionally returns a fresh client rather than mutating the
+// shared http.DefaultClient.
 func createCustomHTTPClient() *http.Client {
 	// Create custom transport that adds headers
 	customTransport := &headerTransport{

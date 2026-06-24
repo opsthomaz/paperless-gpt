@@ -30,6 +30,9 @@ const CustomFieldsEditor: React.FC = () => {
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
+  // True once the initial data has loaded; a later save failure shows an inline
+  // banner instead of replacing the whole view.
+  const [loaded, setLoaded] = useState(false);
 
   // Ensures all fields have safe defaults when the API returns a partial object
   const normalizeSettings = useCallback((raw: Partial<SettingsData> = {}): SettingsData => ({
@@ -42,6 +45,7 @@ const CustomFieldsEditor: React.FC = () => {
   // forcePull=true triggers a fresh sync of custom fields from Paperless-ngx
   const fetchInitialData = useCallback(async (forcePull = false) => {
     setIsLoading(true);
+    setError(null);
     try {
       const settingsRes = await fetch('./api/settings');
       if (!settingsRes.ok) throw new Error('Failed to fetch settings');
@@ -62,6 +66,7 @@ const CustomFieldsEditor: React.FC = () => {
         console.warn('Failed to fetch custom fields:', customFieldsRes.status);
         setCustomFields([]);
       }
+      setLoaded(true);
     } catch (err) {
       console.error('Error fetching initial data:', err);
       setError(err instanceof Error ? err.message : 'An unknown error occurred');
@@ -142,7 +147,9 @@ const CustomFieldsEditor: React.FC = () => {
 
   if (isLoading) return <div className="p-6 text-gray-400">Loading...</div>;
 
-  if (error) {
+  // Only an initial load failure replaces the whole view; a save failure after a
+  // successful load is surfaced via the inline banner below.
+  if (error && !loaded) {
     return (
       <div className="bg-red-100 border border-red-400 text-red-700 px-4 py-3 rounded relative m-6" role="alert">
         <span className="block sm:inline">{error}</span>
@@ -165,6 +172,12 @@ const CustomFieldsEditor: React.FC = () => {
       {successMessage && (
         <div className="fixed bottom-4 right-4 bg-green-500 text-white px-6 py-3 rounded-lg shadow-lg transition-transform transform animate-bounce" role="alert">
           <span className="block sm:inline">{successMessage}</span>
+        </div>
+      )}
+
+      {error && (
+        <div className="mb-6 bg-red-100 border border-red-400 text-red-700 px-4 py-3 rounded" role="alert">
+          <span className="block sm:inline">{error}</span>
         </div>
       )}
 

@@ -23,9 +23,9 @@ type GetDocumentApiResponseResult struct {
 	Correspondent int `json:"correspondent"`
 	// DocumentType        interface{}   `json:"document_type"`
 	// StoragePath         interface{}   `json:"storage_path"`
-	Title   string `json:"title"`
-	Content string `json:"content"`
-	Tags    []int  `json:"tags"`
+	Title       string `json:"title"`
+	Content     string `json:"content"`
+	Tags        []int  `json:"tags"`
 	CreatedDate string `json:"created"`
 	// Modified            time.Time     `json:"modified"`
 	// Added               time.Time     `json:"added"`
@@ -124,19 +124,25 @@ type DocumentSuggestion struct {
 	SuggestedDocumentType  string                  `json:"suggested_document_type,omitempty"`
 	SuggestedCustomFields  []CustomFieldSuggestion `json:"suggested_custom_fields,omitempty"`
 	SuggestedSummary       string                  `json:"suggested_summary,omitempty"`
-	KeepOriginalTags       bool                    `json:"keep_original_tags,omitempty"`
-	RemoveTags             []string                `json:"remove_tags,omitempty"`
-	AddTags                []string                `json:"add_tags,omitempty"`
-	CustomFieldsWriteMode  string                  `json:"custom_fields_write_mode,omitempty"`
-	CustomFieldsEnable     bool                    `json:"custom_fields_enable"`
+	// KeepOriginalTags controls tag merging on update: when true, SuggestedTags are
+	// appended to the document's existing tags; when false they replace them.
+	KeepOriginalTags bool `json:"keep_original_tags,omitempty"`
+	// RemoveTags lists tag names filtered out of the final tag set during update.
+	RemoveTags []string `json:"remove_tags,omitempty"`
+	// CustomFieldsWriteMode is "append" or "replace" for custom-field updates.
+	CustomFieldsWriteMode string `json:"custom_fields_write_mode,omitempty"`
+	// CustomFieldsEnable toggles whether suggested custom fields are written on update.
+	CustomFieldsEnable bool `json:"custom_fields_enable"`
 }
 
+// Correspondent mirrors the paperless-ngx correspondent payload used when
+// creating a correspondent via its API.
 type Correspondent struct {
 	Name              string `json:"name"`
-	MatchingAlgorithm int    `json:"matching_algorithm"`
-	Match             string `json:"match"`
-	IsInsensitive     bool   `json:"is_insensitive"`
-	Owner             *int   `json:"owner"`
+	MatchingAlgorithm int    `json:"matching_algorithm"` // paperless-ngx matching algorithm ID (1 = any word)
+	Match             string `json:"match"`              // pattern used by the matching algorithm ("" disables auto-matching)
+	IsInsensitive     bool   `json:"is_insensitive"`     // whether matching is case-insensitive
+	Owner             *int   `json:"owner"`              // owning user ID; nil means unowned/global
 	SetPermissions    struct {
 		View struct {
 			Users  []int `json:"users"`

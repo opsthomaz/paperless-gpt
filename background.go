@@ -13,13 +13,21 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-// This is our interface, allowing us to enable proper testing
+// BackgroundProcessor is the set of operations the background loop drives each
+// cycle. *App is the production implementation; the interface exists so the loop
+// (StartBackgroundTasks) can be unit-tested against a mock. Each method returns the
+// number of documents processed.
 type BackgroundProcessor interface {
 	processAutoOcrTagDocuments(ctx context.Context) (int, error)
 	processAutoTagDocuments(ctx context.Context) (int, error)
 	isOcrEnabled() bool
 }
 
+// getBackgroundDocumentTimeout resolves the per-document processing timeout from the
+// BACKGROUND_DOCUMENT_TIMEOUT environment variable. A bare integer is interpreted as
+// seconds; otherwise a Go duration string (e.g. "90s", "5m") is accepted. A value of
+// "0" (or any non-positive value) disables the timeout and returns 0. An unset,
+// empty, unparseable, or negative value falls back to the 15-minute default.
 func getBackgroundDocumentTimeout() time.Duration {
 	const defaultTimeout = 15 * time.Minute
 
@@ -50,6 +58,10 @@ func getBackgroundDocumentTimeout() time.Duration {
 	return timeout
 }
 
+// withBackgroundDocumentTimeout derives a per-document context from parent, bounded
+// by getBackgroundDocumentTimeout. When the timeout is disabled (<= 0) it returns
+// the parent unchanged with a no-op cancel func, so callers can always defer cancel
+// uniformly.
 func withBackgroundDocumentTimeout(parent context.Context) (context.Context, context.CancelFunc) {
 	timeout := getBackgroundDocumentTimeout()
 	if timeout <= 0 {
@@ -59,8 +71,28 @@ func withBackgroundDocumentTimeout(parent context.Context) (context.Context, con
 	return context.WithTimeout(parent, timeout)
 }
 
+// sleepOrDone waits for d, or returns early if ctx is cancelled. It returns true
+// when ctx was cancelled (so the caller should stop), keeping shutdown responsive
+// even during a long backoff sleep.
+func sleepOrDone(ctx context.Context, d time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return true
+	case <-time.After(d):
+		return false
+	}
+}
+
 // StartBackgroundTasks runs the background processing loop until ctx is cancelled.
 // It is a blocking call — callers should invoke it in a goroutine: go StartBackgroundTasks(ctx, app).
+//
+// Each cycle runs OCR tagging first (when OCR is enabled) and then auto-tagging, so
+// classify-only documents aren't starved by a continuous OCR backlog.
+// On error the loop logs and backs off exponentially from minBackoffDuration up to
+// maxBackoffDuration, resetting the backoff after any successful cycle; when a cycle
+// processes nothing it pauses for pollingInterval before trying again. Every wait is
+// cancellation-aware (see sleepOrDone), so a cancelled ctx shuts the loop down
+// promptly even mid-backoff.
 func StartBackgroundTasks(ctx context.Context, app BackgroundProcessor) {
 	minBackoffDuration := 10 * time.Second
 	maxBackoffDuration := time.Hour
@@ -88,22 +120,23 @@ func StartBackgroundTasks(ctx context.Context, app BackgroundProcessor) {
 				count += ocrCount
 			}
 
-			// Run auto-tagging after OCR
-			// Only run auto-tagging if OCR did not find any documents to process, otherwise re-run OCR
-			if count == 0 {
-				autoCount, err := app.processAutoTagDocuments(ctx)
-				if err != nil {
-					return 0, fmt.Errorf("error in processAutoTagDocuments: %w", err)
-				}
-				count += autoCount
+			// Always run auto-tagging too, so classify-only documents aren't starved
+			// by a continuous OCR backlog.
+			autoCount, err := app.processAutoTagDocuments(ctx)
+			if err != nil {
+				return 0, fmt.Errorf("error in processAutoTagDocuments: %w", err)
 			}
+			count += autoCount
 
 			return count, nil
 		}()
 
 		if err != nil {
 			log.Errorf("Error in background tagging: %v", err)
-			time.Sleep(backoffDuration)
+			if sleepOrDone(ctx, backoffDuration) {
+				log.Infoln("Background tasks shutting down")
+				return
+			}
 
 			// Exponential backoff logic
 			backoffDuration *= 2
@@ -111,14 +144,18 @@ func StartBackgroundTasks(ctx context.Context, app BackgroundProcessor) {
 				log.Warnf("Max backoff duration reached. Using %v", maxBackoffDuration)
 				backoffDuration = maxBackoffDuration
 			}
-		} else {
-			// Reset backoff when processing succeeds
-			backoffDuration = minBackoffDuration
+			continue
 		}
+
+		// Reset backoff when processing succeeds
+		backoffDuration = minBackoffDuration
 
 		// If nothing was processed, pause before next cycle
 		if processedCount == 0 {
-			time.Sleep(pollingInterval)
+			if sleepOrDone(ctx, pollingInterval) {
+				log.Infoln("Background tasks shutting down")
+				return
+			}
 		}
 	}
 }
@@ -151,7 +188,12 @@ func (app *App) classifyDocument(ctx context.Context, document Document, logger 
 	return &suggestions[0], nil
 }
 
-// processAutoTagDocuments handles the background auto-tagging of documents
+// processAutoTagDocuments fetches a batch of documents carrying the autoTag, then
+// classifies each and writes the suggested metadata back to paperless. Documents
+// that also carry the autoOcrTag are skipped here and left to the OCR path. It
+// returns the number of documents successfully processed; per-document failures are
+// logged, accumulated, and returned joined together so one bad document does not
+// abort the batch.
 func (app *App) processAutoTagDocuments(ctx context.Context) (int, error) {
 	documents, err := app.Client.GetDocumentsByTag(ctx, autoTag, 25)
 	if err != nil {
@@ -217,7 +259,14 @@ func (app *App) processAutoTagDocuments(ctx context.Context) (int, error) {
 	return processedCount, nil
 }
 
-// processAutoOcrTagDocuments handles the background auto-tagging of OCR documents
+// processAutoOcrTagDocuments fetches a batch of documents carrying the autoOcrTag
+// and runs OCR on each under a per-document timeout (see withBackgroundDocumentTimeout).
+// Successful OCR content is saved; when AUTO_OCR_THEN_CLASSIFY is enabled it then
+// chains into classification so a single pass also fills in title/metadata. The
+// autoOcrTag is always removed afterwards so the document leaves the queue (even on
+// a partial result, to avoid an infinite retry loop), and the OCR-complete tag is
+// added when tagging is enabled. It returns the number of documents successfully
+// processed; per-document failures are logged, accumulated, and returned joined.
 func (app *App) processAutoOcrTagDocuments(ctx context.Context) (int, error) {
 	documents, err := app.Client.GetDocumentsByTag(ctx, autoOcrTag, 25)
 	if err != nil {
@@ -312,26 +361,29 @@ func (app *App) processAutoOcrTagDocuments(ctx context.Context) (int, error) {
 		documentSuggestion := DocumentSuggestion{
 			ID:               document.ID,
 			OriginalDocument: document,
-			SuggestedContent: processedDoc.Text,
 			RemoveTags:       []string{autoOcrTag},
-			// Add OCR complete tag if tagging is enabled and PDF wasn't uploaded (upload handles tagging)
-			AddTags: func() []string {
-				if app.pdfOCRTagging && !options.UploadPDF {
-					return []string{app.pdfOCRCompleteTag}
-				}
-				return nil
-			}(),
 		}
 
-		if app.pdfOCRTagging && app.pdfOCRCompleteTag != "" {
-			// Add the OCR complete tag if tagging is enabled
-			documentSuggestion.SuggestedTags = []string{app.pdfOCRCompleteTag}
-			documentSuggestion.KeepOriginalTags = true
-			docLogger.Infof("Adding OCR complete tag '%s'", app.pdfOCRCompleteTag)
+		if processedDoc.Partial {
+			// OCR result is incomplete/empty/refused: preserve the document's existing
+			// content and do NOT mark it OCR-complete. The auto-OCR tag is still removed
+			// so the document leaves the queue (avoids an infinite retry loop and wasted
+			// LLM calls); re-tag manually to retry.
+			docLogger.Warn("OCR result is partial; preserving existing content and not marking OCR-complete")
+		} else {
+			documentSuggestion.SuggestedContent = processedDoc.Text
+
+			if app.pdfOCRTagging && app.pdfOCRCompleteTag != "" {
+				// Add the OCR complete tag if tagging is enabled
+				documentSuggestion.SuggestedTags = []string{app.pdfOCRCompleteTag}
+				documentSuggestion.KeepOriginalTags = true
+				docLogger.Infof("Adding OCR complete tag '%s'", app.pdfOCRCompleteTag)
+			}
 		}
 
 		// Chain into classification if enabled so OCR output can drive metadata in a single pass.
-		if autoOcrThenClassify {
+		// Skipped when the OCR result is partial — there's no fresh content to classify on.
+		if autoOcrThenClassify && !processedDoc.Partial {
 			docLogger.Info("Chaining into classification after OCR")
 
 			classifyDoc, fetchErr := app.Client.GetDocument(docCtx, document.ID)
