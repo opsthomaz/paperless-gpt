@@ -69,28 +69,38 @@ type llmModelOption struct {
 	Hint  string `json:"hint"`
 }
 
-// personalDefaultModel is the Claude Code alias used when no personal-mode model
-// has been chosen yet. Sonnet keeps subscription quota use reasonable for OCR and
-// classification volume.
-const personalDefaultModel = "sonnet"
+// personalDefaultModel is the model used when no personal-mode model has been
+// chosen yet. Opus 5.5 gives the best OCR and classification quality; pick
+// another entry in the settings UI to trade quality for subscription quota.
+const personalDefaultModel = "claude-opus-5-5"
 
 // llmModelCatalog lists the models offered per mode. IDs are what gets sent to
 // the provider; the UI also allows a free-form entry. Prices are Anthropic API
-// list prices per 1M input/output tokens at the time of writing.
+// list prices per 1M input/output tokens as of 2026-12-18 (platform.claude.com/docs/en/about-claude/pricing).
 func llmModelCatalog() map[LLMMode][]llmModelOption {
 	return map[LLMMode][]llmModelOption{
 		LLMModeAPI: {
-			{ID: "claude-opus-4-8", Label: "Claude Opus 4.8", Hint: "$5 / $25 per 1M tokens · current production default"},
-			{ID: "claude-opus-5", Label: "Claude Opus 5", Hint: "$5 / $25 per 1M tokens · newer Opus generation"},
-			{ID: "claude-sonnet-5", Label: "Claude Sonnet 5", Hint: "$2 / $10 per 1M tokens · good balance for OCR and classification"},
-			{ID: "claude-haiku-4-5", Label: "Claude Haiku 4.5", Hint: "$1 / $5 per 1M tokens · fastest and cheapest"},
-			{ID: "claude-fable-5-1", Label: "Claude Fable 5.1", Hint: "$10 / $50 per 1M tokens · most capable, most expensive"},
+			// Current generation.
+			{ID: "claude-opus-5-5", Label: "Claude Opus 5.5", Hint: "$4 / $20 per 1M tokens · default · best quality for OCR and classification"},
+			{ID: "claude-sonnet-5-5", Label: "Claude Sonnet 5.5", Hint: "$2 / $10 per 1M tokens · good balance of speed and quality"},
+			{ID: "claude-haiku-5-5", Label: "Claude Haiku 5.5", Hint: "$0.10 / $0.50 per 1M tokens · cheapest · check OCR quality on hard scans"},
+			{ID: "claude-fable-5-2", Label: "Claude Fable 5.2", Hint: "$8 / $40 per 1M tokens · most capable · overkill for most documents"},
+			// Earlier models still served by the API.
+			{ID: "claude-opus-5", Label: "Claude Opus 5", Hint: "$5 / $25 per 1M tokens · previous Opus"},
+			{ID: "claude-opus-4-8", Label: "Claude Opus 4.8", Hint: "$5 / $25 per 1M tokens · older Opus"},
+			{ID: "claude-sonnet-5", Label: "Claude Sonnet 5", Hint: "$2 / $10 per 1M tokens · previous Sonnet"},
+			{ID: "claude-sonnet-4-6", Label: "Claude Sonnet 4.6", Hint: "$3 / $15 per 1M tokens · older Sonnet"},
+			{ID: "claude-haiku-4-5", Label: "Claude Haiku 4.5", Hint: "$1 / $5 per 1M tokens · previous Haiku"},
+			{ID: "claude-fable-5-1", Label: "Claude Fable 5.1", Hint: "$10 / $50 per 1M tokens · previous Fable"},
 		},
 		LLMModePersonal: {
-			{ID: "sonnet", Label: "Sonnet (latest)", Hint: "Recommended · best subscription-quota efficiency for documents"},
-			{ID: "opus", Label: "Opus (latest)", Hint: "Higher quality · consumes subscription quota much faster"},
-			{ID: "haiku", Label: "Haiku (latest)", Hint: "Fastest · lowest quota use · weaker on hard scans"},
-			{ID: "fable", Label: "Fable (latest)", Hint: "Most capable · heaviest quota use; overkill for most documents"},
+			{ID: "claude-opus-5-5", Label: "Claude Opus 5.5", Hint: "Default · best quality for OCR and classification · uses more subscription quota"},
+			{ID: "claude-sonnet-5-5", Label: "Claude Sonnet 5.5", Hint: "Faster · lighter on subscription quota"},
+			{ID: "claude-haiku-5-5", Label: "Claude Haiku 5.5", Hint: "Fastest · lowest quota use · weaker on hard scans"},
+			// Aliases follow whatever the installed Claude Code CLI maps them to.
+			{ID: "opus", Label: "Opus (latest alias)", Hint: "Tracks the newest Opus the CLI knows"},
+			{ID: "sonnet", Label: "Sonnet (latest alias)", Hint: "Tracks the newest Sonnet the CLI knows"},
+			{ID: "haiku", Label: "Haiku (latest alias)", Hint: "Tracks the newest Haiku the CLI knows"},
 		},
 	}
 }
