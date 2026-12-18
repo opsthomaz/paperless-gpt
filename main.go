@@ -140,8 +140,12 @@ func refreshCustomFieldsCache(client ClientInterface) {
 type App struct {
 	Client             ClientInterface
 	Database           *gorm.DB
-	LLM                llms.Model
-	ocrProvider        ocr.Provider      // OCR provider interface
+	LLM                llms.Model        // classification LLM; read via getLLM() (hot-swappable)
+	ocrProvider        ocr.Provider      // OCR provider interface; read via getOCRProvider() (hot-swappable)
+	llmMu              sync.RWMutex      // guards LLM, ocrProvider, llmSettings, llmActive
+	llmSettings        LLMSettings       // persisted mode/model selection (see llm_runtime.go)
+	llmActive          resolvedLLM       // what LLM/ocrProvider were built from
+	ocrConfigBase      ocr.Config        // startup OCR config; vision provider/model overridden per mode
 	ocrProcessMode     string            // OCR processing mode: "image" (default), "pdf" or "whole_pdf"
 	docProcessor       DocumentProcessor // Optional: Can be used for mocking
 	localHOCRPath      string            // Path for saving hOCR files locally
@@ -218,17 +222,14 @@ func main() {
 		log.Fatalf("Failed to load templates: %v", err)
 	}
 
-	// Initialize LLM
-	llm, err := createLLM()
-	if err != nil {
-		log.Fatalf("Failed to create LLM client: %v", err)
-	}
-
-	// Validate the vision LLM configuration early. The OCR pipeline builds its own
-	// provider via ocr.NewProvider, so this is purely a fail-fast startup check.
+	// Validate the vision LLM environment configuration early (fail-fast). The
+	// providers actually used at runtime are built by initLLMRuntime from the
+	// persisted mode/model selection (config/llm-settings.json), which may
+	// override the environment's provider and model.
 	if _, err := createVisionLLM(); err != nil {
 		log.Fatalf("Failed to create Vision LLM client: %v", err)
 	}
+	var err error
 
 	// Initialize OCR provider
 	var ocrProvider ocr.Provider
@@ -335,10 +336,10 @@ func main() {
 		}
 	}
 
-	// If provider is LLM, but no VISION_LLM_PROVIDER is set, don't initialize OCR provider
-	if providerType == "llm" && visionLlmProvider == "" {
-		log.Warn("OCR provider is set to LLM, but no VISION_LLM_PROVIDER is set. Disabling OCR.")
-	} else {
+	// Non-LLM OCR providers (Azure, Google Document AI, Docling, …) are fixed for
+	// the process lifetime. The "llm" provider is built by initLLMRuntime below so
+	// its vision provider and model can be switched at runtime from the UI.
+	if providerType != "llm" {
 		ocrProvider, err = ocr.NewProvider(ocrConfig)
 		if err != nil {
 			log.Fatalf("Failed to initialize OCR provider: %v", err)
@@ -356,8 +357,8 @@ func main() {
 	app := &App{
 		Client:             client,
 		Database:           database,
-		LLM:                llm,
 		ocrProvider:        ocrProvider,
+		ocrConfigBase:      ocrConfig,
 		ocrProcessMode:     ocrProcessMode,
 		docProcessor:       nil, // App itself implements DocumentProcessor
 		localHOCRPath:      localHOCRPath,
@@ -371,6 +372,10 @@ func main() {
 		pdfOCRTagging:      pdfOCRTagging,
 		pdfSkipExistingOCR: pdfSkipExistingOCR,
 	}
+
+	// Build the classification LLM and (LLM-based) OCR provider from the persisted
+	// mode/model selection, falling back to the environment defaults.
+	app.initLLMRuntime()
 
 	if app.isOcrEnabled() {
 		fmt.Printf("Using %s as manual OCR tag\n", manualOcrTag)
@@ -417,6 +422,9 @@ func main() {
 		api.POST("/prompts", updatePromptsHandler)
 		api.GET("/settings", app.getSettingsHandler)
 		api.POST("/settings", app.updateSettingsHandler)
+		api.GET("/llm-settings", app.getLLMSettingsHandler)
+		api.PUT("/llm-settings", app.updateLLMSettingsHandler)
+		api.POST("/llm-settings/test", app.testLLMSettingsHandler)
 
 		// OCR endpoints
 		api.POST("/documents/:id/ocr", app.submitOCRJobHandler)
@@ -598,7 +606,7 @@ func initLogger() {
 
 // isOcrEnabled reports whether an OCR provider was successfully initialized.
 func (app *App) isOcrEnabled() bool {
-	return app.ocrProvider != nil
+	return app.getOCRProvider() != nil
 }
 
 // validateOCRProviderModeCompatibility validates that the OCR provider supports the specified processing mode
@@ -1060,16 +1068,23 @@ func getRateLimitConfig(isVision bool) RateLimitConfig {
 	}
 }
 
-// createLLM creates the appropriate LLM client based on the provider
+// createLLM creates the classification LLM from the environment (LLM_PROVIDER /
+// LLM_MODEL). The runtime switcher uses buildTextLLM directly.
 func createLLM() (llms.Model, error) {
-	switch strings.ToLower(llmProvider) {
+	return buildTextLLM(llmProvider, llmModel)
+}
+
+// buildTextLLM creates the rate-limited classification LLM for an explicit
+// provider/model pair.
+func buildTextLLM(provider, model string) (llms.Model, error) {
+	switch strings.ToLower(provider) {
 	case "mistral":
 		mistralApiKey := os.Getenv("MISTRAL_API_KEY")
 		if mistralApiKey == "" {
 			return nil, fmt.Errorf("Mistral API key is not set")
 		}
 		llm, err := mistral.New(
-			mistral.WithModel(llmModel),
+			mistral.WithModel(model),
 			mistral.WithAPIKey(mistralApiKey),
 		)
 		if err != nil {
@@ -1087,7 +1102,7 @@ func createLLM() (llms.Model, error) {
 		}
 
 		options := []openai.Option{
-			openai.WithModel(llmModel),
+			openai.WithModel(model),
 			openai.WithToken(apiToken),
 			openai.WithHTTPClient(createCustomHTTPClient()),
 		}
@@ -1118,7 +1133,7 @@ func createLLM() (llms.Model, error) {
 			host = "http://127.0.0.1:11434"
 		}
 		opts := []ollama.Option{
-			ollama.WithModel(llmModel),
+			ollama.WithModel(model),
 			ollama.WithServerURL(host),
 		}
 		if ctxLenStr := os.Getenv("OLLAMA_CONTEXT_LENGTH"); ctxLenStr != "" {
@@ -1137,7 +1152,7 @@ func createLLM() (llms.Model, error) {
 		return NewRateLimitedLLM(llm, getRateLimitConfig(false)), nil
 	case "googleai":
 		// googleThinkingBudget is parsed once in validateOrDefaultEnvVars and reused here
-		provider, err := NewGoogleAIProvider(context.Background(), llmModel, os.Getenv("GOOGLEAI_API_KEY"), googleThinkingBudget)
+		provider, err := NewGoogleAIProvider(context.Background(), model, os.Getenv("GOOGLEAI_API_KEY"), googleThinkingBudget)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create GoogleAI provider: %w", err)
 		}
@@ -1147,7 +1162,7 @@ func createLLM() (llms.Model, error) {
 	case "anthropic":
 		// Native Anthropic provider (official SDK) — langchaingo's bundled client
 		// always sends "temperature", which Opus 4.7/4.8 reject with HTTP 400.
-		provider, err := anthropicllm.New(llmModel, os.Getenv("ANTHROPIC_API_KEY"))
+		provider, err := anthropicllm.New(model, os.Getenv("ANTHROPIC_API_KEY"))
 		if err != nil {
 			return nil, err
 		}
@@ -1156,9 +1171,9 @@ func createLLM() (llms.Model, error) {
 	case "claudecode":
 		// Drives the Claude Code CLI (subscription-authed). High per-call overhead;
 		// see internal/claudecode. No API key needed. Model comes from LLM_MODEL.
-		return NewRateLimitedLLM(claudecode.NewFromEnv(llmModel), getRateLimitConfig(false)), nil
+		return NewRateLimitedLLM(claudecode.NewFromEnv(model), getRateLimitConfig(false)), nil
 	default:
-		return nil, fmt.Errorf("unsupported LLM provider: %s (supported: openai, ollama, mistral, googleai, anthropic, claudecode)", llmProvider)
+		return nil, fmt.Errorf("unsupported LLM provider: %s (supported: openai, ollama, mistral, googleai, anthropic, claudecode)", provider)
 	}
 }
 
@@ -1166,7 +1181,13 @@ func createLLM() (llms.Model, error) {
 // VISION_LLM_PROVIDER. When the provider is unset/unrecognized it returns
 // (nil, nil), signalling that vision is not enabled.
 func createVisionLLM() (llms.Model, error) {
-	switch strings.ToLower(visionLlmProvider) {
+	return buildVisionLLM(visionLlmProvider, visionLlmModel)
+}
+
+// buildVisionLLM creates the rate-limited vision LLM for an explicit
+// provider/model pair (nil, nil when the provider is empty/unknown).
+func buildVisionLLM(provider, model string) (llms.Model, error) {
+	switch strings.ToLower(provider) {
 	case "mistral":
 		mistralApiKey := os.Getenv("MISTRAL_API_KEY")
 		if mistralApiKey == "" {
@@ -1174,7 +1195,7 @@ func createVisionLLM() (llms.Model, error) {
 		}
 		llm, err := openai.New(
 			openai.WithToken(mistralApiKey),
-			openai.WithModel(visionLlmModel),
+			openai.WithModel(model),
 			openai.WithBaseURL("https://api.mistral.ai/v1"),
 		)
 		if err != nil {
@@ -1192,7 +1213,7 @@ func createVisionLLM() (llms.Model, error) {
 		}
 
 		options := []openai.Option{
-			openai.WithModel(visionLlmModel),
+			openai.WithModel(model),
 			openai.WithToken(apiToken),
 			openai.WithHTTPClient(createCustomHTTPClient()),
 		}
@@ -1219,7 +1240,7 @@ func createVisionLLM() (llms.Model, error) {
 		return NewRateLimitedLLM(llm, getRateLimitConfig(true)), nil
 	case "ollama":
 		opts := []ollama.Option{
-			ollama.WithModel(visionLlmModel),
+			ollama.WithModel(model),
 			ollama.WithServerURL(resolveVisionOllamaHost()),
 		}
 		if ctxLenStr := os.Getenv("OLLAMA_CONTEXT_LENGTH"); ctxLenStr != "" {
@@ -1237,7 +1258,7 @@ func createVisionLLM() (llms.Model, error) {
 		// Apply rate limiting with isVision=true
 		return NewRateLimitedLLM(llm, getRateLimitConfig(true)), nil
 	case "googleai":
-		provider, err := ocr.NewGoogleAIProvider(context.Background(), visionLlmModel, os.Getenv("GOOGLEAI_API_KEY"), googleThinkingBudget)
+		provider, err := ocr.NewGoogleAIProvider(context.Background(), model, os.Getenv("GOOGLEAI_API_KEY"), googleThinkingBudget)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create GoogleAI provider: %w", err)
 		}
@@ -1246,7 +1267,7 @@ func createVisionLLM() (llms.Model, error) {
 		return NewRateLimitedLLM(provider, getRateLimitConfig(true)), nil
 	case "anthropic":
 		// Native Anthropic provider (official SDK) — see createLLM for rationale.
-		provider, err := anthropicllm.New(visionLlmModel, os.Getenv("ANTHROPIC_API_KEY"))
+		provider, err := anthropicllm.New(model, os.Getenv("ANTHROPIC_API_KEY"))
 		if err != nil {
 			return nil, err
 		}
@@ -1255,7 +1276,7 @@ func createVisionLLM() (llms.Model, error) {
 	case "claudecode":
 		// Drives the Claude Code CLI (subscription-authed) for vision OCR. See
 		// createLLM. Model comes from VISION_LLM_MODEL (independent of the text path).
-		return NewRateLimitedLLM(claudecode.NewFromEnv(visionLlmModel), getRateLimitConfig(true)), nil
+		return NewRateLimitedLLM(claudecode.NewFromEnv(model), getRateLimitConfig(true)), nil
 	default:
 		log.Infoln("Vision LLM not enabled")
 		return nil, nil

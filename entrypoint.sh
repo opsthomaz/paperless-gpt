@@ -21,7 +21,7 @@ if ! getent passwd paperless-gpt >/dev/null; then
 fi
 
 # Create necessary directories
-mkdir -p /app/prompts /app/config /app/db /home/paperless-gpt
+mkdir -p /app/prompts /app/config /app/db /app/claude /home/paperless-gpt
 
 # Set ownership for app and home directories to handle all file permissions
 chown -R paperless-gpt:paperless-gpt /app /home/paperless-gpt

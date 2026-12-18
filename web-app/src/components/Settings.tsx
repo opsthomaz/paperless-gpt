@@ -2,10 +2,15 @@ import React from 'react';
 import PromptsEditor from './PromptsEditor';
 import CustomFieldsEditor from './CustomFieldsEditor';
 import TagSettings from './TagSettings';
+import LLMProviderSettings from './LLMProviderSettings';
 
 const Settings: React.FC = () => {
   return (
     <main className="p-4">
+      <div className="p-6 bg-gray-100 dark:bg-gray-900">
+        <LLMProviderSettings />
+      </div>
+
       <div className="p-6 bg-gray-100 dark:bg-gray-900">
         <PromptsEditor />
       </div>

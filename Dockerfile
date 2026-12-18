@@ -83,10 +83,34 @@ RUN sed -i \
 # Build the binary using caching for both go modules and build cache
 RUN CGO_ENABLED=1 GOMAXPROCS=$(nproc) go build -tags musl -o paperless-gpt .
 
-# Stage 3: Create a lightweight image with just the binary
+# Stage 3: Fetch the Claude Code CLI. Personal-account mode (LLM mode "personal"
+# in the settings UI) drives it with `claude -p` so calls use a Claude
+# subscription instead of API credits. Pinned version + SHA-256 from the release
+# manifest (https://downloads.claude.ai/claude-code-releases/<version>/manifest.json);
+# the musl build runs on Alpine without glibc.
+FROM docker.io/alpine:3.23.3 AS claude-cli
+
+ARG CLAUDE_CODE_VERSION=2.1.282
+ARG CLAUDE_CODE_PLATFORM=linux-x64-musl
+ARG CLAUDE_CODE_SHA256=e01fc77a210c54acf69205db13d8d50d11fa6ac62b81b6c6201de8440c293b0d
+
+RUN apk add --no-cache curl \
+    && curl -fsSL -o /claude "https://downloads.claude.ai/claude-code-releases/${CLAUDE_CODE_VERSION}/${CLAUDE_CODE_PLATFORM}/claude" \
+    && echo "${CLAUDE_CODE_SHA256}  /claude" | sha256sum -c - \
+    && chmod 755 /claude
+
+# Stage 4: Create a lightweight image with the binary and the CLI
 FROM docker.io/alpine:3.23.3
 
 ENV GIN_MODE=release
+
+# Claude Code CLI state (credentials from `claude auth login`, settings) lives in
+# CLAUDE_CONFIG_DIR — mount a volume there to persist it. The CLI must never
+# self-update inside the image, and headless calls skip telemetry/update checks.
+# Auth for personal mode: CLAUDE_CODE_OAUTH_TOKEN (from `claude setup-token`).
+ENV CLAUDE_CONFIG_DIR=/app/claude \
+    DISABLE_AUTOUPDATER=1 \
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 
 # Install necessary runtime dependencies
 RUN apk add --no-cache \
@@ -98,6 +122,10 @@ WORKDIR /app/
 
 # Copy the Go binary from the builder stage
 COPY --from=builder /app/paperless-gpt .
+
+# Claude Code CLI for personal-account mode; fail the build if it cannot run here.
+COPY --from=claude-cli /claude /usr/local/bin/claude
+RUN /usr/local/bin/claude --version
 
 # Copy the entrypoint script
 COPY entrypoint.sh .

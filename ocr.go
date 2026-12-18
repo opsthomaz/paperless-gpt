@@ -122,7 +122,8 @@ func (app *App) ProcessDocumentOCR(ctx context.Context, documentID int, options 
 	if !options.UploadPDF && options.ReplaceOriginal {
 		return nil, fmt.Errorf("invalid OCROptions: cannot set ReplaceOriginal=true when UploadPDF=false")
 	}
-	if app.ocrProvider == nil {
+	baseProvider := app.getOCRProvider()
+	if baseProvider == nil {
 		return nil, fmt.Errorf("OCR is not enabled: no OCR provider configured (set OCR_PROVIDER / VISION_LLM_PROVIDER)")
 	}
 
@@ -134,7 +135,7 @@ func (app *App) ProcessDocumentOCR(ctx context.Context, documentID int, options 
 
 	// Render OCR prompt per-document with existing content (same pattern as title/tag/etc. prompts).
 	// Use a call-scoped provider clone to avoid mutating the shared singleton.
-	provider := app.ocrProvider
+	provider := baseProvider
 	ocrPrompt, err := renderOCRPrompt(options.ExistingContent)
 	if err != nil {
 		docLogger.WithError(err).Warn("Failed to render per-document OCR prompt, using provider default")

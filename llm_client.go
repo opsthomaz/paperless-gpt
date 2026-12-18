@@ -36,6 +36,10 @@ func isRetryableError(err error) bool {
 		"invalid request", "invalid_request", "authentication",
 		"unauthorized", "permission", "not found", "deprecated",
 		"is not set", "no choices",
+		// Claude Code CLI (personal mode) and Anthropic billing failures: retrying
+		// within seconds cannot fix a missing login or an empty credit balance.
+		"not logged in", "run /login", "credit balance", "invalid api key",
+		"usage limit",
 	} {
 		if strings.Contains(msg, t) {
 			return false

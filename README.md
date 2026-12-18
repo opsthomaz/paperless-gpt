@@ -101,7 +101,8 @@ https://github.com/user-attachments/assets/bd5d38b9-9309-40b9-93ca-918dfa4f3fd4
     - [Metadata Copying Limitations](#metadata-copying-limitations)
     - [Safety Features](#safety-features)
     - [Usage Recommendations](#usage-recommendations)
-  - [Configuration](#configuration)
+  - [AI Provider: API credits vs. personal Claude account](#ai-provider-api-credits-vs-personal-claude-account)
+- [Configuration](#configuration)
     - [Environment Variables](#environment-variables)
     - [Custom Prompt Templates](#custom-prompt-templates)
       - [Template Variables](#template-variables)
@@ -559,6 +560,36 @@ For best results with the enhanced OCR features:
 4. **Local Copies**: Enable local file saving (`CREATE_LOCAL_HOCR` and `CREATE_LOCAL_PDF`) to keep copies of the enhanced files as an extra precaution.
 
 5. **Tagging Strategy**: Use the OCR complete tag (`PDF_OCR_COMPLETE_TAG`) to track which documents have already been processed.
+
+## AI Provider: API credits vs. personal Claude account
+
+paperless-gpt can reach Claude in two ways, switchable at runtime from **Settings → AI Provider** in the web UI (no restart needed; the choice is stored in `config/llm-settings.json` and survives restarts):
+
+| Mode | How it works | Cost | When to use |
+|------|--------------|------|-------------|
+| **API credits** | The provider from `LLM_PROVIDER` / `VISION_LLM_PROVIDER` (normally the Anthropic API with `ANTHROPIC_API_KEY`) | Billed per token; needs a positive credit balance | High volume, lowest latency, exact model IDs |
+| **Personal account** | The bundled Claude Code CLI (`claude -p`) authenticated with your Claude Pro/Max subscription | No API credits; draws on the subscription's usage limits | Low/steady volume when you already pay for a subscription |
+
+Each mode remembers its own **classification model** and **OCR / vision model**, chosen from a catalog or typed as a custom ID. Personal mode accepts the CLI aliases `sonnet`, `opus`, `haiku`, `fable` or a full model name. The **Test connection** button sends one tiny prompt through the selected mode and model without changing the running configuration; **Save & apply** builds the new providers first and only then swaps them in, so a failed switch leaves the current setup untouched. Requests already in flight finish on the provider they started with.
+
+Personal mode trade-offs: every call spawns a full Claude Code agent turn, so expect roughly 5x the tokens and latency of a direct API call, and processing pauses when the subscription's usage window is exhausted.
+
+### Authenticating the container for personal mode
+
+The Docker image ships the Claude Code CLI (pinned by version and SHA-256 in the `Dockerfile`). Give it a long-lived subscription token:
+
+```bash
+claude setup-token                 # on any machine where you are logged in; opens the browser
+# paste the printed sk-ant-oat01-… token into your compose environment:
+CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-...
+docker compose up -d paperless-gpt
+```
+
+Alternatively mount a volume at `CLAUDE_CONFIG_DIR` (`/app/claude`) and run `docker compose exec -it -u 10001 paperless-gpt claude auth login` once. The settings page shows whether the container's CLI is found and logged in.
+
+Related environment variables: `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_TIMEOUT` (per-call timeout, default `180s`), `CLAUDE_CODE_MAX_TURNS` (default `8`), `CLAUDE_CODE_EFFORT` (`low`…`max`, default = CLI default), `CLAUDE_CODE_EXTRA_ARGS`, `CLAUDE_CODE_BINARY`. `ANTHROPIC_API_KEY` is never passed to the CLI, so personal mode can never fall back to metered API calls.
+
+API endpoints behind the page: `GET /api/llm-settings` (selection, active providers, catalog, readiness), `PUT /api/llm-settings` (apply), `POST /api/llm-settings/test` (probe a mode/model).
 
 ## Configuration
 

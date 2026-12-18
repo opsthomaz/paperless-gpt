@@ -462,7 +462,7 @@ func (app *App) reOCRPageHandler(c *gin.Context) {
 		reOcrCancellersMu.Unlock()
 	}()
 
-	result, err := app.ocrProvider.ProcessImage(reOcrCtx, imageContent, pageIdx+1)
+	result, err := app.getOCRProvider().ProcessImage(reOcrCtx, imageContent, pageIdx+1)
 
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
@@ -695,7 +695,7 @@ func (app *App) analyzeDocumentsHandler(c *gin.Context) {
 	finalPrompt := promptBuffer.String()
 
 	// Call LLM with the custom prompt and document contexts
-	llmResponse, err := app.LLM.Call(ctx, finalPrompt) //nolint:staticcheck
+	llmResponse, err := app.getLLM().Call(ctx, finalPrompt) //nolint:staticcheck
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Error calling LLM"})
 		log.Errorf("Error calling LLM: %v", err)
