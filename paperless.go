@@ -101,6 +101,10 @@ func lookupTagID(availableTags map[string]int, tagName string) (string, int, boo
 	return lookupNamedID("Tag", availableTags, tagName)
 }
 
+// maxTitleLength is the longest document title paperless-ngx accepts, in
+// characters.
+const maxTitleLength = 128
+
 // isNoMatchCorrespondent recognizes explicit no-match values from the
 // correspondent prompt. They must never become real correspondents.
 func isNoMatchCorrespondent(name string) bool {
@@ -1409,9 +1413,12 @@ func (client *PaperlessClient) UpdateDocuments(ctx context.Context, documents []
 		}
 
 		// --- TITLE ---
+		// paperless-ngx limits a title to 128 characters. Cut by characters,
+		// not bytes: a byte cut shortens accented titles too early and can
+		// split a character in two.
 		suggestedTitle := document.SuggestedTitle
-		if len(suggestedTitle) > 128 {
-			suggestedTitle = suggestedTitle[:128]
+		if runes := []rune(suggestedTitle); len(runes) > maxTitleLength {
+			suggestedTitle = string(runes[:maxTitleLength])
 		}
 		if suggestedTitle != "" && suggestedTitle != originalDoc.Title {
 			originalFields["title"] = originalDoc.Title
