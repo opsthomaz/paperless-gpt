@@ -147,7 +147,7 @@ const AdhocAnalysis: React.FC = () => {
           aria-labelledby="adhoc-prompt-heading"
           value={prompt}
           onChange={(e) => setPrompt(e.target.value)}
-          className="w-full h-48 p-2 border rounded-sm dark:bg-gray-700 dark:border-gray-600"
+          className="w-full h-48 p-2 border rounded-sm bg-white dark:bg-gray-700 dark:border-gray-600"
         />
       </div>
 
