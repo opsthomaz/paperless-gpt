@@ -19,6 +19,11 @@ export default tseslint.config(
     },
     rules: {
       ...reactHooks.configs.recommended.rules,
+      // Added to the recommended set in eslint-plugin-react-hooks 7.1. They
+      // point at extra renders, not wrong behaviour; kept visible as warnings
+      // until the components they flag are reworked.
+      'react-hooks/set-state-in-effect': 'warn',
+      'react-hooks/refs': 'warn',
       'react-refresh/only-export-components': [
         'warn',
         { allowConstantExport: true },
