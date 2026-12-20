@@ -837,6 +837,28 @@ func TestOCRDocument_TimeoutLosesAtMostThePagesInFlight(t *testing.T) {
 	assert.Len(t, s.provider.calledPages(), 10-storedFirst, "the second run only transcribes what is missing")
 }
 
+// A provider reports a request that the document's deadline cancelled as a
+// service failure. The run must report the deadline, or the queue would pause
+// for a provider outage that does not exist.
+func TestOCRDocument_TimeoutIsNotMistakenForAProviderOutage(t *testing.T) {
+	s := newPagesTestSetup(t, 4)
+	s.provider.answer = func(page, _ int) (*ocr.OCRResult, error) {
+		if page >= 2 {
+			time.Sleep(80 * time.Millisecond)
+			return nil, fmt.Errorf("request cancelled: %w: %w", llmerrors.ErrTransient, context.DeadlineExceeded)
+		}
+		return &ocr.OCRResult{Text: pageText(page)}, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	_, _, err := s.run(ctx, "auto", OCROptions{})
+
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.False(t, llmerrors.IsDocumentIndependent(err), "the deadline is the document's, not the provider's")
+}
+
 // --- tiling ---------------------------------------------------------------
 
 // tileLLM answers by which part of the page the prompt names.

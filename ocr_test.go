@@ -8,7 +8,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,12 +21,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// recordingOCRProvider records the pages it is asked for. Pages of one
+// document are processed concurrently, so the record is guarded and kept
+// sorted.
 type recordingOCRProvider struct {
+	mu    sync.Mutex
 	pages []int
 }
 
 func (p *recordingOCRProvider) ProcessImage(_ context.Context, _ []byte, pageNumber int) (*ocr.OCRResult, error) {
+	p.mu.Lock()
 	p.pages = append(p.pages, pageNumber)
+	sort.Ints(p.pages)
+	p.mu.Unlock()
 	// Long enough to clear IsMeaningfulOCRText's 12-alphanumeric floor. A bare
 	// "page N" is rejected as non-actionable, which would fail this test for a
 	// reason that has nothing to do with the page limit it actually covers.

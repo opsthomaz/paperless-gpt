@@ -692,6 +692,10 @@ func (app *App) runWorkflowDocumentOCR(ctx context.Context, document Document, w
 		}
 
 		// Same rules as the auto-OCR poll (see accountOCRFailure).
+		if app.ocrTimedOutWithProgress(ctx, jobID, err) {
+			docLogger.Infof("The document's time (BACKGROUND_DOCUMENT_TIMEOUT) ran out after %d new pages were stored; the next cycle continues with the remaining pages", app.ocrRunNewPages(jobID))
+			return nil, nil
+		}
 		if gaveUp := app.accountOCRFailure(ctx, document, triggerTag, jobID, err, docLogger); gaveUp {
 			return nil, nil
 		}
@@ -798,8 +802,7 @@ func (app *App) accountOCRFailure(ctx context.Context, document Document, trigge
 	case isProviderOutage(err):
 		docLogger.Infof("The failure is not about this document (%s); it keeps its tags and nothing is counted against it", shortError(err))
 		return false
-	case errors.Is(err, context.DeadlineExceeded) && app.ocrRunNewPages(jobID) > 0:
-		docLogger.Infof("BACKGROUND_DOCUMENT_TIMEOUT passed after %d new pages were stored; the next run continues with the remaining pages and this attempt is not counted as a failure", app.ocrRunNewPages(jobID))
+	case app.ocrTimedOutWithProgress(ctx, jobID, err):
 		return false
 	}
 
@@ -829,6 +832,14 @@ func (app *App) accountOCRFailure(ctx context.Context, document Document, trigge
 	}
 	app.resetDocumentFailures(failureKindOCR, document.ID)
 	return true
+}
+
+// ocrTimedOutWithProgress reports whether a run ended because the document's
+// time ran out (BACKGROUND_DOCUMENT_TIMEOUT, not a shutdown) after it had
+// stored new pages. Such a run is not a failure: the next one continues with
+// the remaining pages.
+func (app *App) ocrTimedOutWithProgress(ctx context.Context, jobID string, err error) bool {
+	return ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) && app.ocrRunNewPages(jobID) > 0
 }
 
 // accountIncompleteOCR applies the failure rules to a run that finished
@@ -982,6 +993,12 @@ func (app *App) processAutoOcrDocument(ctx context.Context, document Document) (
 			docLogger.Warnf("Failed to prune OCR runs: %v", pruneErr)
 		}
 
+		if app.ocrTimedOutWithProgress(ctx, jobID, err) {
+			// Not a failure and not an error for the loop to back off on: the
+			// document simply needs more than one cycle.
+			docLogger.Infof("The document's time (BACKGROUND_DOCUMENT_TIMEOUT) ran out after %d new pages were stored; the next cycle continues with the remaining pages", app.ocrRunNewPages(jobID))
+			return false, nil
+		}
 		if gaveUp := app.accountOCRFailure(ctx, document, autoOcrTag, jobID, err, docLogger); gaveUp {
 			// The document is out of the queue now; don't let its handled
 			// error keep the whole loop in backoff.
@@ -1025,7 +1042,7 @@ func (app *App) processAutoOcrDocument(ctx context.Context, document Document) (
 	// A provider problem during classification is reported after the OCR
 	// text is safely written, so the loop pauses without losing the OCR.
 	var outageErr error
-	if classifyAfterOCR && !processedDoc.Skipped {
+	if classifyAfterOCR {
 		docLogger.Info("Chaining into classification after OCR")
 		classifyErr := app.classifyAfterOCR(docCtx, document, processedDoc, &documentSuggestion, docLogger)
 		switch {

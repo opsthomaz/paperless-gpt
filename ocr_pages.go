@@ -441,18 +441,19 @@ func (run *pageRun) transcribePage(ctx context.Context, index int, logger *logru
 		return outcome
 	}
 
+	// Page routing is only planned for runs that need no page images.
+	if index < len(run.routes) && run.routes[index].UseTextLayer {
+		logger.Infof("Using the page's own text layer instead of OCR (%s)", run.routes[index].Reason)
+		outcome.status, outcome.text = pageStatusOK, run.routes[index].Text
+		return outcome
+	}
+
 	page, err := run.source.RenderPage(ctx, index, run.tiles)
 	if err != nil {
 		return fail(err)
 	}
 	if run.keepImages && len(page.Tiles) == 1 {
 		outcome.image = page.Tiles[0]
-	}
-
-	if index < len(run.routes) && run.routes[index].UseTextLayer {
-		logger.Infof("Using the page's own text layer instead of OCR (%s)", run.routes[index].Reason)
-		outcome.status, outcome.text = pageStatusOK, run.routes[index].Text
-		return outcome
 	}
 
 	if page.BlankKnown && page.Blank && run.blankDetection {
@@ -697,7 +698,10 @@ dispatch:
 	close(pageList)
 	wg.Wait()
 
-	if ctx.Err() != nil && (result.abortErr == nil || !errors.Is(result.abortErr, ctx.Err())) {
+	if ctx.Err() != nil {
+		// The document's own deadline or a shutdown ended the run. Report
+		// that, not what the interrupted calls returned: a provider reports
+		// its cancelled request as a service failure, which this is not.
 		result.abortErr = fmt.Errorf("OCR of document %d stopped after %d of %d pages: %w", opts.documentID, len(result.stored), result.totalPages, ctx.Err())
 	}
 	return result
