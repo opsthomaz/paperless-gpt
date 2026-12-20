@@ -1,5 +1,6 @@
 import axios from "axios";
 import { Document } from "../../DocumentProcessor";
+import { CoverageResponse, RetranscribeResult } from "./coverageModel";
 
 export interface OCRRunOptions {
   limit_pages: number;
@@ -47,6 +48,21 @@ export interface OCRRun {
   pdf_action: "none" | "attached" | "versioned" | "replaced" | "skipped" | "failed" | "";
   pdf_detail?: string;
   error?: string;
+  /**
+   * Every page of the document has a stored transcription. A run can finish
+   * ("completed") without being complete; only a complete run can be applied.
+   */
+  complete?: boolean;
+  incomplete_reason?: string;
+  pages_stored?: number;
+  pages_reused?: number;
+  /** 1-based page numbers, comma-separated. */
+  failed_pages?: string;
+  failed_detail?: string;
+  blank_pages?: string;
+  low_text_pages?: string;
+  /** The run's text was written to the document in paperless-ngx. */
+  applied?: boolean;
   started_at: string;
   finished_at?: string;
 }
@@ -148,17 +164,45 @@ export async function reOCRPage(
   return { pageIndex, text: data.text, ocrLimitHit: data.ocrLimitHit, generationInfo: data.generationInfo };
 }
 
-export async function applyContent(
+/**
+ * Writes the text of a run to its document. The server only does so when the
+ * run holds every page of the document; otherwise it answers 409 with the
+ * reason and changes nothing. editedTexts are the pages changed by hand.
+ */
+export async function applyRun(
   document: Document,
-  content: string
+  jobId: string,
+  editedTexts: Record<number, string>
 ): Promise<void> {
-  await axios.patch("./api/update-documents", [
-    {
-      id: document.id,
-      original_document: document,
-      suggested_content: content,
-    },
-  ]);
+  await axios.post(`./api/documents/${document.id}/ocr/apply`, {
+    job_id: jobId,
+    pages: Object.entries(editedTexts).map(([pageIndex, text]) => ({
+      page_index: Number(pageIndex),
+      text,
+    })),
+  });
+}
+
+export async function fetchCoverage(): Promise<CoverageResponse> {
+  const { data } = await axios.get<CoverageResponse>("./api/ocr/coverage");
+  return { ...data, documents: data.documents || [] };
+}
+
+/**
+ * Puts documents back into the OCR queue. classify decides whether their
+ * metadata is generated again afterwards.
+ */
+export async function retranscribeDocuments(
+  documentIds: number[],
+  classify: boolean
+): Promise<RetranscribeResult[]> {
+  const { data } = await axios.post<{ results: RetranscribeResult[] }>(
+    "./api/ocr/retranscribe",
+    { document_ids: documentIds, classify },
+    // 207 (some queued) and 502 (none queued) carry per-document results too.
+    { validateStatus: (status) => status === 200 || status === 207 || status === 502 }
+  );
+  return data.results || [];
 }
 
 export async function saveOCRDefaults(options: OCRRunOptions): Promise<void> {

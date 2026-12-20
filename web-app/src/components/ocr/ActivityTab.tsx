@@ -157,7 +157,23 @@ const ActivityTab: React.FC<ActivityTabProps> = ({ config }) => {
                 : null;
             const errorDetail =
               run.error && run.status !== "completed" ? run.error : null;
-            const hasDetails = Boolean(errorDetail || pdfDetail);
+            // A run that finished without covering the whole document: its
+            // text was not written and the document is not marked complete.
+            const incompleteDetail =
+              run.status === "completed" && run.complete === false
+                ? `Not complete: ${run.incomplete_reason || "not every page was transcribed"}. The text was not written to the document.`
+                : null;
+            const failedPagesDetail = run.failed_detail || null;
+            const pageNotes = [
+              run.pages_reused ? `${run.pages_reused} pages taken over from an earlier run` : "",
+              run.blank_pages ? `blank pages: ${run.blank_pages}` : "",
+              run.low_text_pages ? `little text on pages: ${run.low_text_pages}` : "",
+            ]
+              .filter(Boolean)
+              .join(" · ");
+            const hasDetails = Boolean(
+              errorDetail || pdfDetail || incompleteDetail || failedPagesDetail
+            );
             return (
               <li
                 key={run.id}
@@ -224,6 +240,24 @@ const ActivityTab: React.FC<ActivityTabProps> = ({ config }) => {
                       )}
                     >
                       {errorDetail}
+                    </p>
+                  )}
+                  {incompleteDetail && (
+                    <p
+                      className={classNames(
+                        "mt-0.5 text-xs font-medium text-warn",
+                        isExpanded ? "whitespace-pre-wrap break-words" : "truncate"
+                      )}
+                    >
+                      {incompleteDetail}
+                    </p>
+                  )}
+                  {pageNotes && (
+                    <p className="mt-0.5 truncate text-xs text-muted">{pageNotes}</p>
+                  )}
+                  {isExpanded && failedPagesDetail && (
+                    <p className="mt-0.5 whitespace-pre-wrap break-words text-xs text-neg">
+                      {failedPagesDetail}
                     </p>
                   )}
                   {hasDetails && (
