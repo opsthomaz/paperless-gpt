@@ -13,6 +13,7 @@ import (
 	"text/template"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	_ "image/jpeg"
 
@@ -98,6 +99,29 @@ func (app *App) getSuggestedCorrespondent(ctx context.Context, content string, s
 	return response, nil
 }
 
+// maxTagNameLength bounds the length of an LLM-suggested tag name; anything
+// longer is treated as text that leaked into the response and is discarded.
+const maxTagNameLength = 64
+
+// splitSuggestedTags splits the model's comma-separated answer into tag
+// names. A tag name is short and on one line: anything else is reasoning or
+// commentary that leaked into the answer, and would otherwise be created as a
+// tag when new tags are allowed, so it is discarded.
+func splitSuggestedTags(response string, logger *logrus.Entry) []string {
+	rawTags := strings.Split(response, ",")
+	tags := make([]string, 0, len(rawTags))
+	for _, tag := range rawTags {
+		tag = strings.TrimSpace(tag)
+		if strings.ContainsAny(tag, "\n\r") || utf8.RuneCountInString(tag) > maxTagNameLength {
+			// Only the length is logged: the text may come from the document.
+			logger.Warnf("Discarding malformed suggested tag (%d characters)", utf8.RuneCountInString(tag))
+			continue
+		}
+		tags = append(tags, tag)
+	}
+	return tags
+}
+
 // getSuggestedTags generates suggested tags for a document using the LLM.
 // tmplOverride, when non-nil, replaces the global tagTemplate for this call.
 func (app *App) getSuggestedTags(
@@ -173,10 +197,7 @@ func (app *App) getSuggestedTags(
 
 	response := textsanitize.StripReasoning(completion.Choices[0].Content)
 
-	suggestedTags := strings.Split(response, ",")
-	for i, tag := range suggestedTags {
-		suggestedTags[i] = strings.TrimSpace(tag)
-	}
+	suggestedTags := splitSuggestedTags(response, logger)
 
 	// append the original tags to the suggested tags
 	suggestedTags = append(suggestedTags, originalTags...)
