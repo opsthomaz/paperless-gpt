@@ -1,6 +1,7 @@
 import { ArrowPathIcon } from "@heroicons/react/24/outline";
 import axios from "axios";
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { apiErrorMessage, apiErrorStatus } from "./apiError";
 import Button from "./components/ui/Button";
 import Toast, { ToastData } from "./components/ui/Toast";
 import DocumentsToProcess from "./components/DocumentsToProcess";
@@ -110,6 +111,8 @@ const fetchApprovals = async (): Promise<DocumentSuggestion[] | null> => {
   }
 };
 const POLL_INTERVAL_MS = 1500;
+// Failed status checks in a row before the user is told (about five seconds).
+const POLL_FAILURES_BEFORE_NOTICE = 3;
 
 const DocumentProcessor: React.FC = () => {
   const [documents, setDocuments] = useState<Document[]>([]);
@@ -143,6 +146,7 @@ const DocumentProcessor: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<ToastData | null>(null);
   const pollingDocumentsRef = useRef(false);
+  const pollFailures = useRef(0);
   const consumedJobsRef = useRef<Set<string>>(new Set());
 
   // The manual queue: documents with the review tag that don't already have
@@ -184,7 +188,10 @@ const DocumentProcessor: React.FC = () => {
     } catch (err) {
       console.error("Error fetching initial data:", err);
       setError(
-        "Could not reach the paperless-gpt backend. Check that the service is running, then retry."
+        apiErrorMessage(
+          err,
+          "Could not reach the paperless-gpt backend. Check that the service is running, then retry."
+        )
       );
     } finally {
       setLoading(false);
@@ -297,6 +304,9 @@ const DocumentProcessor: React.FC = () => {
         const { data } = await axios.get<SuggestionJobStatus>(
           `./api/jobs/suggestions/${job.job_id}`
         );
+        if (pollFailures.current >= POLL_FAILURES_BEFORE_NOTICE) {
+          setError(null); // the connection is back
+        }
         setJob(data);
         if (data.status === "completed") {
           consumeJobResult(data, false);
@@ -314,13 +324,31 @@ const DocumentProcessor: React.FC = () => {
           });
           localStorage.removeItem(ACTIVE_JOB_KEY);
         }
+        pollFailures.current = 0;
       } catch (err) {
         console.error("Error polling suggestion job:", err);
-        setError(
-          "Lost track of the generation job — the backend may have restarted. Start a new generation to continue."
-        );
-        localStorage.removeItem(ACTIVE_JOB_KEY);
-        setJob(null);
+        // Only "no such job" means the job is gone (the backend restarted).
+        // A request that failed for another reason says nothing about the
+        // job, which keeps running and keeps costing: stay on it, so its
+        // result is not thrown away over a moment without connection.
+        if (apiErrorStatus(err) === 404) {
+          setError(
+            "Lost track of the generation job — the backend may have restarted. Start a new generation to continue."
+          );
+          localStorage.removeItem(ACTIVE_JOB_KEY);
+          setJob(null);
+          pollFailures.current = 0;
+          return;
+        }
+        pollFailures.current += 1;
+        if (pollFailures.current === POLL_FAILURES_BEFORE_NOTICE) {
+          setError(
+            apiErrorMessage(
+              err,
+              "Cannot reach the backend to check on the generation."
+            ) + " Still trying; the generation itself keeps running."
+          );
+        }
       }
     }, POLL_INTERVAL_MS);
     return () => clearInterval(interval);
@@ -355,7 +383,10 @@ const DocumentProcessor: React.FC = () => {
     } catch (err) {
       console.error("Error starting suggestion job:", err);
       setError(
-        "Could not start generating suggestions. Check the backend connection, then retry."
+        apiErrorMessage(
+          err,
+          "Could not start generating suggestions. Check the backend connection, then retry."
+        )
       );
     }
   };
@@ -388,6 +419,10 @@ const DocumentProcessor: React.FC = () => {
       await axios.post(`./api/jobs/suggestions/${job.job_id}/stop`);
     } catch (err) {
       console.error("Error stopping suggestion job:", err);
+      // The job is still running: say so instead of looking as if it stopped.
+      setError(
+        apiErrorMessage(err, "Could not cancel the generation; it is still running.")
+      );
     }
   };
 
@@ -426,7 +461,9 @@ const DocumentProcessor: React.FC = () => {
       setSelectedIds(new Set(data.map((doc) => doc.id)));
     } catch (err) {
       console.error("Error reloading documents:", err);
-      setError("Could not reload documents. Check the backend connection.");
+      setError(
+        apiErrorMessage(err, "Could not reload documents. Check the backend connection.")
+      );
     } finally {
       setLoading(false);
     }

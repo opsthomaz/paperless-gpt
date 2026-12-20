@@ -6,6 +6,7 @@ import axios from 'axios';
 import { useEffect, useState } from 'react';
 import type { SettingsData } from './Settings';
 import Button from './ui/Button';
+import { apiErrorMessage } from '../apiError';
 
 interface TagSettingsProps {
   settings: SettingsData | null;
@@ -59,7 +60,7 @@ export default function TagSettings({
       onSettingsSaved(response.data.settings);
     } catch (error) {
       console.error('Error saving tag settings:', error);
-      setSaveError('Could not save tag settings. Try again.');
+      setSaveError(apiErrorMessage(error, 'Could not save tag settings. Try again.'));
     } finally {
       setSaving(false);
     }
