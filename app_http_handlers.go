@@ -133,9 +133,6 @@ func (app *App) getSettingsHandler(c *gin.Context) {
 
 // updateSettingsHandler handles the POST /api/settings endpoint
 func (app *App) updateSettingsHandler(c *gin.Context) {
-	settingsMutex.Lock()
-	defer settingsMutex.Unlock()
-
 	type settingsUpdateRequest struct {
 		CustomFieldsEnable      *bool   `json:"custom_fields_enable"`
 		CustomFieldsSelectedIDs *[]int  `json:"custom_fields_selected_ids"`
@@ -143,11 +140,17 @@ func (app *App) updateSettingsHandler(c *gin.Context) {
 		TagsAutoCreate          *bool   `json:"tags_auto_create"`
 	}
 
+	// The request is read before the settings are locked: the lock is the
+	// one every document being processed reads the settings under, and a
+	// client that sends its body slowly, or never, would hold it.
 	var update settingsUpdateRequest
 	if err := c.ShouldBindJSON(&update); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request payload"})
 		return
 	}
+
+	settingsMutex.Lock()
+	defer settingsMutex.Unlock()
 
 	if update.CustomFieldsEnable != nil {
 		settings.CustomFieldsEnable = *update.CustomFieldsEnable
