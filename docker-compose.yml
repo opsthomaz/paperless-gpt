@@ -3,6 +3,10 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      # Shown in the web app and at startup. Set them when building, e.g.
+      #   VERSION="$(git describe --tags --always --dirty)" \
+      #   COMMIT="$(git rev-parse --short=12 HEAD)" \
+      #   BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" docker compose build
       args:
         VERSION: ${VERSION:-docker-local}
         COMMIT: ${COMMIT:-unknown}
@@ -16,6 +20,14 @@ services:
       # Find your user's ID with `id -u` and group ID with `id -g`.
       PUID: ${PUID:-10001}
       PGID: ${PGID:-10001}
+      # The web app has no login of its own. List the host names and
+      # addresses it is opened with; requests for any other host name are
+      # refused, so a website cannot reach it through a name of its own
+      # (DNS rebinding). An entry without a port matches every port.
+      # ALLOWED_HOSTS: paperless-gpt.example.com,192.168.1.10:8080,localhost:8080
+      # Address of paperless-ngx as your browser reaches it, for links to
+      # documents.
+      # PAPERLESS_PUBLIC_URL: https://paperless.example.com
     env_file:
       - .env
     volumes:

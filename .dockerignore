@@ -6,3 +6,21 @@ web-app/playwright_report
 web-app/test-results
 .github
 .git
+# Rebuilt inside the image
+web-app/dist
+*.tsbuildinfo
+paperless-gpt
+# Runtime state, when the build directory is also where volumes are mounted:
+# settings, prompts, the history database, CLI credentials, OCR output
+config
+prompts
+db
+claude
+hocr
+pdf
+# Not needed to build
+tests
+demo
+demo.mp4
+docs
+*.md
