@@ -347,8 +347,20 @@ export default function LLMProviderSettings() {
     >
       {heading}
 
+      {active.error && (
+        <p role="alert" className="mt-4 break-words text-sm text-neg">
+          <span className="font-semibold">
+            {modeLabel(active.mode)} is selected but not running.
+          </span>{" "}
+          No AI requests are made, and the service does not switch to another
+          mode on its own. Reason: {active.error}
+        </p>
+      )}
+
       <p className="mt-4 border-l-2 border-primary bg-primary-tint px-3 py-2 text-sm">
-        <span className="font-semibold">Active now:</span>{" "}
+        <span className="font-semibold">
+          {active.error ? "Selected:" : "Active now:"}
+        </span>{" "}
         {modeLabel(active.mode)} · classification{" "}
         <span className="break-all font-mono">
           {active.text_provider}/{active.text_model}

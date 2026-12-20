@@ -21,6 +21,8 @@ export interface ActiveInfo {
   vision_provider: string;
   vision_model: string;
   ocr_enabled: boolean;
+  /** Why the selected mode is not running; unset while it runs. */
+  error?: string;
 }
 
 export interface CatalogEntry {
