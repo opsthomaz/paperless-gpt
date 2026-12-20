@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"paperless-gpt/internal/llmerrors"
 
@@ -175,4 +176,55 @@ func TestSanitizeOCRTextUnwrapsOnlyAWrappingFence(t *testing.T) {
 			assert.Equal(t, tc.want, got)
 		})
 	}
+}
+
+// A provider's Retry-After is honoured: the wait is at least that long, even
+// when it is longer than VISION_LLM_BACKOFF_MAX_WAIT.
+func TestProcessImage_HonoursRetryAfter(t *testing.T) {
+	t.Setenv("VISION_LLM_MAX_RETRIES", "3")
+	t.Setenv("VISION_LLM_BACKOFF_MAX_WAIT", "1ms")
+
+	rateLimited := llmerrors.WithRetryAfter(fmt.Errorf("429 Too Many Requests: %w", llmerrors.ErrTransient), 120*time.Millisecond)
+	llm := &fakeVisionLLM{errs: []error{rateLimited}}
+
+	start := time.Now()
+	result, err := retryTestProvider(llm).ProcessImage(context.Background(), testJPEG(t), 1)
+
+	require.NoError(t, err)
+	assert.Equal(t, "ocr text", result.Text)
+	assert.Equal(t, 2, llm.calls)
+	assert.GreaterOrEqual(t, time.Since(start), 120*time.Millisecond, "the retry waits as long as the provider asked")
+}
+
+// A wait the provider asks for that is longer than a page should hold a
+// worker ends the retries; the failure stays a transient one for the caller.
+func TestProcessImage_GivesUpOnVeryLongRetryAfter(t *testing.T) {
+	t.Setenv("VISION_LLM_MAX_RETRIES", "3")
+	t.Setenv("VISION_LLM_BACKOFF_MAX_WAIT", "1ms")
+
+	rateLimited := llmerrors.WithRetryAfter(fmt.Errorf("429 Too Many Requests: %w", llmerrors.ErrTransient), time.Hour)
+	llm := &fakeVisionLLM{errs: []error{rateLimited}}
+
+	_, err := retryTestProvider(llm).ProcessImage(context.Background(), testJPEG(t), 1)
+
+	require.Error(t, err)
+	assert.Equal(t, 1, llm.calls)
+	assert.ErrorIs(t, err, llmerrors.ErrTransient)
+}
+
+// A model that finished normally without writing anything gave an empty
+// answer. It comes back as an empty result, like an empty answer of any
+// other provider, and is not retried as a service failure.
+func TestProcessImage_NoTextIsAnEmptyResult(t *testing.T) {
+	t.Setenv("VISION_LLM_MAX_RETRIES", "8")
+	t.Setenv("VISION_LLM_BACKOFF_MAX_WAIT", "1ms")
+
+	llm := &fakeVisionLLM{errs: []error{fmt.Errorf("anthropic: %w", llmerrors.ErrNoText)}}
+	result, err := retryTestProvider(llm).ProcessImage(context.Background(), testJPEG(t), 1)
+
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	assert.Empty(t, result.Text)
+	assert.False(t, result.OcrLimitHit)
+	assert.Equal(t, 1, llm.calls)
 }

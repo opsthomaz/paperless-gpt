@@ -948,18 +948,6 @@ func parseDegeneratePageAction(raw string) string {
 	}
 }
 
-// degenerateResultForReview turns a degenerate-output error into its rejected
-// result, for callers that show the text to a person before anything is
-// stored. Every other outcome passes through unchanged. what names the
-// request in the log line.
-func degenerateResultForReview(result *ocr.OCRResult, err error, what string) (*ocr.OCRResult, error) {
-	if degenerate := ocr.AsDegenerateOutput(err); degenerate != nil && degenerate.Result != nil {
-		log.Warnf("%s returned degenerate output (%s); returning it for review", what, degenerate.Reason)
-		return degenerate.Result, nil
-	}
-	return result, err
-}
-
 // allPagesFailedError is the error for a run in which every page that was
 // tried failed, so there is nothing to store. If all of them failed with
 // degenerate output the error stays one, so the callers give up on the

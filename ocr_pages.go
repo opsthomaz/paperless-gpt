@@ -314,6 +314,10 @@ func transcribeOnce(ctx context.Context, provider ocr.Provider, payload []byte, 
 			result, err = degenerate.Result, nil
 		}
 	}
+	if errors.Is(err, llmerrors.ErrNoText) {
+		// The model finished normally and wrote nothing: an empty answer.
+		return "", false, "", nil
+	}
 	if err != nil {
 		return "", false, "", err
 	}

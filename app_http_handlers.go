@@ -889,19 +889,6 @@ func (app *App) reOCRPageHandler(c *gin.Context) {
 		return
 	}
 
-	// Download all images for the document, but only process the requested page
-	imagePaths, _, err := app.Client.DownloadDocumentAsImages(c.Request.Context(), parsedID, limitOcrPages)
-	if err != nil || pageIdx < 0 || pageIdx >= len(imagePaths) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid page index or failed to download images"})
-		return
-	}
-	// #nosec G304 -- imagePaths are produced by the app-controlled document image cache.
-	imageContent, err := os.ReadFile(imagePaths[pageIdx])
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to read image file"})
-		return
-	}
-
 	cancelKey := fmt.Sprintf("%d-%d", parsedID, pageIdx)
 	reOcrCtx, cancelReOcr := context.WithCancel(c.Request.Context())
 	defer cancelReOcr()
@@ -919,10 +906,13 @@ func (app *App) reOCRPageHandler(c *gin.Context) {
 		reOcrCancellersMu.Unlock()
 	}()
 
-	result, err := app.getOCRProvider().ProcessImage(reOcrCtx, imageContent, pageIdx+1)
-	// A reviewer asked for this page and sees the result before anything is
-	// applied, so degenerate output is shown (flagged) instead of withheld.
-	result, err = degenerateResultForReview(result, err, fmt.Sprintf("Re-OCR for doc %d page %d", parsedID, pageIdx))
+	// Renders only this page, asks the provider and stores the result under
+	// the run named by job_id (or the document's latest run).
+	result, err := app.reOCRPage(reOcrCtx, parsedID, pageIdx, c.Query("job_id"))
+	if errors.Is(err, errReOCRPageUnavailable) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid page index or failed to download images"})
+		return
+	}
 
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
@@ -938,23 +928,6 @@ func (app *App) reOCRPageHandler(c *gin.Context) {
 		log.Errorf("Re-OCR for doc %d page %d returned nil result.", parsedID, pageIdx)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Re-OCR returned no result"})
 		return
-	}
-
-	var genInfoJSON string
-	if result.GenerationInfo != nil {
-		if b, err := json.Marshal(result.GenerationInfo); err == nil {
-			genInfoJSON = string(b)
-		}
-	}
-	// Attribute the corrected page to a run: an explicit job_id wins,
-	// otherwise the latest run of the document.
-	jobID := c.Query("job_id")
-	if jobID == "" {
-		jobID = LatestOCRRunJobID(app.Database, parsedID)
-	}
-	saveErr := SaveSingleOcrPageResult(app.Database, parsedID, jobID, pageIdx, result.Text, result.OcrLimitHit, genInfoJSON)
-	if saveErr != nil {
-		log.Errorf("Failed to save re-OCR result for doc %d page %d: %v", parsedID, pageIdx, saveErr)
 	}
 
 	c.JSON(http.StatusOK, gin.H{

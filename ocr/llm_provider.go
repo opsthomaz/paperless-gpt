@@ -241,6 +241,13 @@ func (p *LLMProvider) ProcessImage(ctx context.Context, imageContent []byte, pag
 		}
 		logger.Debug("Sending request to vision model")
 		completion, err := p.generateWithTransientRetry(ctx, parts, opts, maxRetries, backoffMax, logger)
+		if errors.Is(err, llmerrors.ErrNoText) {
+			// The model finished normally and wrote nothing. That is an empty
+			// answer, as other providers return it without an error; the
+			// caller decides what an empty page means (see MinPageTextChars).
+			logger.Warn("Vision model returned no text for this page")
+			return &OCRResult{Metadata: map[string]string{"provider": p.provider, "model": p.model}}, nil
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -303,6 +310,11 @@ func (p *LLMProvider) generateWithTransientRetry(ctx context.Context, parts []ll
 			// which would otherwise skip the backoff entirely.
 			backoff = backoffMax
 		}
+		// Wait at least as long as the provider asked for: the Retry-After a
+		// provider reports with its error, or the one carried in the message.
+		if delay, ok := llmerrors.RetryAfter(genErr); ok && delay > backoff {
+			backoff = delay
+		}
 		backoff = retryAfterDelay(genErr, backoff)
 		if backoff > maxProviderRetryDelay {
 			return nil, asTransient(fmt.Errorf("provider retry delay %s exceeds limit: %w", backoff, genErr))
@@ -325,7 +337,7 @@ func isTransientLLMError(err error) bool {
 	switch {
 	case errors.Is(err, llmerrors.ErrTransient):
 		return true
-	case errors.Is(err, llmerrors.ErrAccount), errors.Is(err, llmerrors.ErrTruncated), errors.Is(err, llmerrors.ErrRefused):
+	case errors.Is(err, llmerrors.ErrAccount), errors.Is(err, llmerrors.ErrTruncated), errors.Is(err, llmerrors.ErrRefused), errors.Is(err, llmerrors.ErrNoText):
 		return false
 	}
 	msg := err.Error()

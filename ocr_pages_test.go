@@ -351,6 +351,22 @@ func TestOCRPage_ShortResultIsRetriedOnceThenAcceptedAsLowText(t *testing.T) {
 		assert.Equal(t, pageText(2), processed.Text)
 	})
 
+	t.Run("no text at all, twice: asked once more, then stored empty and flagged", func(t *testing.T) {
+		s := newPagesTestSetup(t, 2)
+		s.provider.answer = func(page, _ int) (*ocr.OCRResult, error) {
+			if page == 2 {
+				return nil, fmt.Errorf("anthropic: %w", llmerrors.ErrNoText)
+			}
+			return &ocr.OCRResult{Text: pageText(page)}, nil
+		}
+		jobID, processed, err := s.run(context.Background(), "auto", OCROptions{})
+		require.NoError(t, err)
+		assert.True(t, processed.Complete, "an empty answer never fails the document by itself")
+		assert.Equal(t, []int{1, 2, 2}, s.provider.calledPages())
+		assert.Equal(t, pageStatusLowText, s.storedPages(jobID)[1].Status)
+		assert.Equal(t, "2", s.runRecord(jobID).LowTextPages, "the page is flagged for review")
+	})
+
 	t.Run("a document of nothing but short pages completes", func(t *testing.T) {
 		s := newPagesTestSetup(t, 2)
 		s.provider.answer = func(int, int) (*ocr.OCRResult, error) { return &ocr.OCRResult{Text: "x"}, nil }
