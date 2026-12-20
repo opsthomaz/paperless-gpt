@@ -81,7 +81,7 @@ const SuggestionCard: React.FC<SuggestionCardProps> = ({
             </p>
           )}
           {suggestion.failed_fields && suggestion.failed_fields.length > 0 && (
-            <p role="status" className="mt-0.5 break-words text-xs text-neg">
+            <p role="status" className="mt-0.5 wrap-break-word text-xs text-neg">
               No suggestion for {suggestion.failed_fields.join("; ")}
             </p>
           )}

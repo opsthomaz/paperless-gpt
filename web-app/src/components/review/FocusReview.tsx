@@ -130,7 +130,7 @@ const FocusReview: React.FC<FocusReviewProps> = ({
       <div
         ref={panelRef}
         tabIndex={-1}
-        className="flex min-h-0 flex-1 flex-col outline-none"
+        className="flex min-h-0 flex-1 flex-col outline-hidden"
         onKeyDown={handleKeyDown}
       >
         <header className="flex shrink-0 items-center justify-between gap-4 border-b border-line px-5 py-3">
@@ -188,7 +188,7 @@ const FocusReview: React.FC<FocusReviewProps> = ({
           <div className="hidden min-h-0 w-1/2 flex-col border-r border-line bg-surface-2 md:flex">
             <div className="flex shrink-0 items-center justify-center border-b border-line p-4">
               {thumbFailed ? (
-                <div className="flex h-40 w-32 items-center justify-center rounded border border-line bg-surface">
+                <div className="flex h-40 w-32 items-center justify-center rounded-sm border border-line bg-surface">
                   <DocumentIcon
                     className="h-10 w-10 text-faint"
                     aria-hidden="true"
@@ -198,7 +198,7 @@ const FocusReview: React.FC<FocusReviewProps> = ({
                 <img
                   src={`./api/documents/${item.id}/thumb`}
                   alt={`Scan preview of “${item.original_document.title}”`}
-                  className="max-h-56 rounded border border-line bg-surface object-contain shadow-card"
+                  className="max-h-56 rounded-sm border border-line bg-surface object-contain shadow-card"
                   onError={() =>
                     setThumbFailedFor((prev) => new Set(prev).add(item.id))
                   }
@@ -228,14 +228,14 @@ const FocusReview: React.FC<FocusReviewProps> = ({
             </div>
             <footer className="flex shrink-0 items-center justify-between gap-3 border-t border-line px-5 py-3">
               <p className="hidden text-xs text-faint sm:block" aria-hidden="true">
-                <kbd className="rounded border border-line bg-surface-2 px-1">j</kbd>/
-                <kbd className="rounded border border-line bg-surface-2 px-1">k</kbd>{" "}
+                <kbd className="rounded-sm border border-line bg-surface-2 px-1">j</kbd>/
+                <kbd className="rounded-sm border border-line bg-surface-2 px-1">k</kbd>{" "}
                 documents ·{" "}
-                <kbd className="rounded border border-line bg-surface-2 px-1">a</kbd>{" "}
+                <kbd className="rounded-sm border border-line bg-surface-2 px-1">a</kbd>{" "}
                 apply ·{" "}
-                <kbd className="rounded border border-line bg-surface-2 px-1">s</kbd>{" "}
+                <kbd className="rounded-sm border border-line bg-surface-2 px-1">s</kbd>{" "}
                 skip ·{" "}
-                <kbd className="rounded border border-line bg-surface-2 px-1">esc</kbd>{" "}
+                <kbd className="rounded-sm border border-line bg-surface-2 px-1">esc</kbd>{" "}
                 close
               </p>
               {decision === "pending" ? (

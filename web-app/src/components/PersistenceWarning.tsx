@@ -54,7 +54,7 @@ const PersistenceWarning: React.FC<{ dirs?: string[] }> = ({ dirs }) => {
           </p>
         ))}
         <p className="text-muted">Put these volumes in your docker compose file and recreate the container:</p>
-        <pre className="overflow-x-auto rounded bg-surface px-3 py-2 font-mono text-xs">
+        <pre className="overflow-x-auto rounded-sm bg-surface px-3 py-2 font-mono text-xs">
           {"volumes:\n" + [...new Set(shown.map((i) => i.fix))].map((f) => `  - ${f}`).join("\n")}
         </pre>
       </div>

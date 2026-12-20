@@ -35,7 +35,7 @@ const DocumentCard: React.FC<DocumentCardProps> = ({
             checked={!!isSelected}
             onChange={() => onSelect(document.id)}
             aria-label={`Select “${document.title}”`}
-            className="mt-0.5 h-5 w-5 shrink-0 cursor-pointer rounded accent-primary"
+            className="mt-0.5 h-5 w-5 shrink-0 cursor-pointer rounded-sm accent-primary"
           />
         )}
       </div>

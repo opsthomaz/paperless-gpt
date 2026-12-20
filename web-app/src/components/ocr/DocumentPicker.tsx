@@ -76,7 +76,7 @@ const DocumentPicker: React.FC<DocumentPickerProps> = ({
         />
         <ComboboxOptions
           transition
-          className="absolute z-dropdown mt-1 max-h-96 w-full overflow-y-auto rounded-md border border-line bg-surface p-1 shadow-raised duration-100 ease-out-quart data-[closed]:opacity-0 empty:invisible"
+          className="absolute z-dropdown mt-1 max-h-96 w-full overflow-y-auto rounded-md border border-line bg-surface p-1 shadow-raised duration-100 ease-out-quart data-closed:opacity-0 empty:invisible"
         >
           {error && <p className="px-3 py-2 text-sm text-neg">{error}</p>}
           {!error && loading && results.length === 0 && (
@@ -97,15 +97,15 @@ const DocumentPicker: React.FC<DocumentPickerProps> = ({
               key={doc.id}
               value={doc}
               className={classNames(
-                "flex cursor-pointer items-center gap-3 rounded px-2 py-2",
-                "data-[focus]:bg-primary-tint"
+                "flex cursor-pointer items-center gap-3 rounded-sm px-2 py-2",
+                "data-focus:bg-primary-tint"
               )}
             >
               <img
                 src={`./api/documents/${doc.id}/thumb`}
                 alt=""
                 loading="lazy"
-                className="h-12 w-9 shrink-0 rounded border border-line bg-surface-2 object-cover"
+                className="h-12 w-9 shrink-0 rounded-sm border border-line bg-surface-2 object-cover"
                 onError={(e) => {
                   (e.target as HTMLImageElement).style.visibility = "hidden";
                 }}

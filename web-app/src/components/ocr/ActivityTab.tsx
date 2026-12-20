@@ -225,7 +225,7 @@ const ActivityTab: React.FC<ActivityTabProps> = ({ config }) => {
                       className={classNames(
                         "mt-0.5 text-xs text-warn",
                         isExpanded
-                          ? "whitespace-pre-wrap break-words"
+                          ? "whitespace-pre-wrap wrap-break-word"
                           : "truncate"
                       )}
                     >
@@ -236,7 +236,7 @@ const ActivityTab: React.FC<ActivityTabProps> = ({ config }) => {
                     <p
                       className={classNames(
                         "mt-0.5 text-xs text-neg",
-                        isExpanded ? "whitespace-pre-wrap break-words" : "truncate"
+                        isExpanded ? "whitespace-pre-wrap wrap-break-word" : "truncate"
                       )}
                     >
                       {errorDetail}
@@ -246,7 +246,7 @@ const ActivityTab: React.FC<ActivityTabProps> = ({ config }) => {
                     <p
                       className={classNames(
                         "mt-0.5 text-xs font-medium text-warn",
-                        isExpanded ? "whitespace-pre-wrap break-words" : "truncate"
+                        isExpanded ? "whitespace-pre-wrap wrap-break-word" : "truncate"
                       )}
                     >
                       {incompleteDetail}
@@ -256,7 +256,7 @@ const ActivityTab: React.FC<ActivityTabProps> = ({ config }) => {
                     <p className="mt-0.5 truncate text-xs text-muted">{pageNotes}</p>
                   )}
                   {isExpanded && failedPagesDetail && (
-                    <p className="mt-0.5 whitespace-pre-wrap break-words text-xs text-neg">
+                    <p className="mt-0.5 whitespace-pre-wrap wrap-break-word text-xs text-neg">
                       {failedPagesDetail}
                     </p>
                   )}

@@ -161,7 +161,7 @@ const formatValue = (value: unknown): string => {
 };
 
 const inputClass =
-  "w-full rounded-md border border-line bg-surface px-3 py-1.5 text-sm focus:border-primary focus:outline-none";
+  "w-full rounded-md border border-line bg-surface px-3 py-1.5 text-sm focus:border-primary focus:outline-hidden";
 
 // ---------------------------------------------------------------------------
 // Small building blocks
@@ -211,7 +211,7 @@ const CustomFieldPicker: React.FC<{
       <label className="flex items-start gap-2 text-sm">
         <input
           type="radio"
-          className="mt-1 accent-[var(--color-primary)]"
+          className="mt-1 accent-primary"
           checked={!own}
           onChange={() => {
             setOwn(false);
@@ -226,7 +226,7 @@ const CustomFieldPicker: React.FC<{
         </span>
       </label>
       <label className="flex items-start gap-2 text-sm">
-        <input type="radio" className="mt-1 accent-[var(--color-primary)]" checked={own} onChange={() => setOwn(true)} />
+        <input type="radio" className="mt-1 accent-primary" checked={own} onChange={() => setOwn(true)} />
         <span>Only these fields for this workflow</span>
       </label>
       {own &&
@@ -238,7 +238,7 @@ const CustomFieldPicker: React.FC<{
               <label key={f.id} className="flex items-center gap-2 text-sm">
                 <input
                   type="checkbox"
-                  className="accent-[var(--color-primary)]"
+                  className="accent-primary"
                   checked={selected.includes(f.id)}
                   onChange={() => toggle(f.id)}
                 />
@@ -282,7 +282,7 @@ const StepToggle: React.FC<{
             aria-checked={current === o.v}
             onClick={() => onChange(o.v)}
             className={classNames(
-              "rounded px-2 py-0.5 text-xs transition-colors",
+              "rounded-sm px-2 py-0.5 text-xs transition-colors",
               current === o.v ? "bg-surface font-medium text-ink shadow-card" : "text-muted hover:text-ink"
             )}
           >
@@ -306,9 +306,9 @@ const ResultRow: React.FC<{ label: string; before?: string; after: string }> = (
   <div className="grid grid-cols-[8rem_1fr] gap-3 border-t border-line py-2 text-sm first:border-t-0">
     <span className="text-muted">{label}</span>
     <div className="min-w-0">
-      <span className="break-words font-medium">{after || "—"}</span>
+      <span className="wrap-break-word font-medium">{after || "—"}</span>
       {before !== undefined && before !== after && (
-        <span className="mt-0.5 block break-words text-xs text-faint">was: {before || "—"}</span>
+        <span className="mt-0.5 block wrap-break-word text-xs text-faint">was: {before || "—"}</span>
       )}
     </div>
   </div>
@@ -634,7 +634,7 @@ const WorkflowEditor: React.FC<WorkflowEditorProps> = ({
           <input
             id="wf-approval"
             type="checkbox"
-            className="mt-0.5 h-4 w-4 rounded border-line accent-primary"
+            className="mt-0.5 h-4 w-4 rounded-sm border-line accent-primary"
             checked={!!wf.require_approval}
             onChange={(e) => set("require_approval", e.target.checked)}
             aria-describedby="wf-approval-hint"
@@ -684,7 +684,7 @@ const WorkflowEditor: React.FC<WorkflowEditorProps> = ({
             </span>
             <input
               type="checkbox"
-              className="h-4 w-4 accent-[var(--color-primary)]"
+              className="h-4 w-4 accent-primary"
               checked={!!wf.enable_ocr}
               disabled={!!defaults && !defaults.ocr_enabled && !wf.enable_ocr}
               onChange={(e) => set("enable_ocr", e.target.checked)}
@@ -697,7 +697,7 @@ const WorkflowEditor: React.FC<WorkflowEditorProps> = ({
                 id="wf-pages"
                 type="number"
                 min={0}
-                className="h-7 w-20 rounded border border-line bg-surface px-2 font-mono text-xs"
+                className="h-7 w-20 rounded-sm border border-line bg-surface px-2 font-mono text-xs"
                 placeholder="default"
                 value={wf.ocr_limit_pages ?? ""}
                 onChange={(e) =>
@@ -738,7 +738,7 @@ const WorkflowEditor: React.FC<WorkflowEditorProps> = ({
                   {label}
                   <span
                     className={classNames(
-                      "rounded px-1 text-[0.6875rem] font-normal",
+                      "rounded-sm px-1 text-[0.6875rem] font-normal",
                       ownPrompts.has(key) ? "bg-primary text-primary-ink" : "text-faint"
                     )}
                   >
@@ -776,7 +776,7 @@ const WorkflowEditor: React.FC<WorkflowEditorProps> = ({
                 </div>
                 <textarea
                   aria-label={`${active.label} prompt`}
-                  className="w-full rounded-md border border-line bg-surface px-3 py-2 font-mono text-xs leading-relaxed focus:border-primary focus:outline-none"
+                  className="w-full rounded-md border border-line bg-surface px-3 py-2 font-mono text-xs leading-relaxed focus:border-primary focus:outline-hidden"
                   rows={12}
                   value={activeValue}
                   onChange={(e) => setPrompt(active.key, e.target.value)}
@@ -802,7 +802,7 @@ const WorkflowEditor: React.FC<WorkflowEditorProps> = ({
                 </div>
                 <pre
                   aria-label={`Global ${active.label} prompt (read-only)`}
-                  className="max-h-48 overflow-auto whitespace-pre-wrap rounded border border-line bg-surface px-3 py-2 font-mono text-xs leading-relaxed text-muted"
+                  className="max-h-48 overflow-auto whitespace-pre-wrap rounded-sm border border-line bg-surface px-3 py-2 font-mono text-xs leading-relaxed text-muted"
                 >
                   {globalPrompt || "(no global prompt found)"}
                 </pre>
@@ -813,7 +813,7 @@ const WorkflowEditor: React.FC<WorkflowEditorProps> = ({
               <p className="flex flex-wrap items-center gap-1 text-xs text-muted">
                 Variables:
                 {variables.map((v) => (
-                  <code key={v} className="rounded bg-surface-2 px-1.5 py-0.5 font-mono">
+                  <code key={v} className="rounded-sm bg-surface-2 px-1.5 py-0.5 font-mono">
                     {`{{${v}}}`}
                   </code>
                 ))}
@@ -854,7 +854,7 @@ const WorkflowEditor: React.FC<WorkflowEditorProps> = ({
 // ---------------------------------------------------------------------------
 
 const TagChip: React.FC<{ children: React.ReactNode }> = ({ children }) => (
-  <span className="rounded bg-surface-2 px-1.5 py-0.5 font-mono text-xs text-ink">{children}</span>
+  <span className="rounded-sm bg-surface-2 px-1.5 py-0.5 font-mono text-xs text-ink">{children}</span>
 );
 
 const WaitingBadge: React.FC<{ id: string }> = ({ id }) => {

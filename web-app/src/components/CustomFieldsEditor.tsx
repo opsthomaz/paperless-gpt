@@ -127,7 +127,7 @@ const CustomFieldsEditor: React.FC<CustomFieldsEditorProps> = ({
 
   if (error || settingsError) {
     return (
-      <div className="bg-red-100 border border-red-400 text-red-700 px-4 py-3 rounded relative m-6" role="alert">
+      <div className="bg-red-100 border border-red-400 text-red-700 px-4 py-3 rounded-sm relative m-6" role="alert">
         <span className="block sm:inline">{error || settingsError}</span>
       </div>
     );
@@ -143,7 +143,7 @@ const CustomFieldsEditor: React.FC<CustomFieldsEditorProps> = ({
         <h1 className="text-3xl font-bold text-gray-800 dark:text-gray-200">Custom Fields</h1>
         <button
           onClick={() => fetchInitialData(true)}
-          className="px-4 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500"
+          className="px-4 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-700 focus:outline-hidden focus:ring-2 focus:ring-offset-2 focus:ring-blue-500"
           aria-label="Refresh custom fields"
         >
           Refresh
@@ -158,7 +158,7 @@ const CustomFieldsEditor: React.FC<CustomFieldsEditorProps> = ({
 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
         <div className="md:col-span-1">
-          <div className="bg-white dark:bg-gray-800 rounded-lg shadow p-4">
+          <div className="bg-white dark:bg-gray-800 rounded-lg shadow-sm p-4">
             <h2 className="text-xl font-semibold mb-4 text-gray-700 dark:text-gray-300">General Settings</h2>
             <div className="flex items-center mb-4">
               <input
@@ -224,7 +224,7 @@ const CustomFieldsEditor: React.FC<CustomFieldsEditorProps> = ({
         </div>
 
         <div className="md:col-span-2">
-          <div className="bg-white dark:bg-gray-800 rounded-lg shadow p-4 h-full">
+          <div className="bg-white dark:bg-gray-800 rounded-lg shadow-sm p-4 h-full">
             <fieldset disabled={!settings.custom_fields_enable} className="disabled:opacity-50">
               <h2 className="text-xl font-semibold mb-4 text-gray-700 dark:text-gray-300">Fields to process:</h2>
               <div className="grid grid-cols-2 md:grid-cols-3 gap-2">
@@ -250,7 +250,7 @@ const CustomFieldsEditor: React.FC<CustomFieldsEditorProps> = ({
           onClick={handleSaveSettings}
           disabled={!isDirty || isSaving}
           aria-busy={isSaving}
-          className={`px-6 py-2 rounded-md font-semibold focus:outline-none focus:ring-2 focus:ring-offset-2 transition-transform transform ${
+          className={`px-6 py-2 rounded-md font-semibold focus:outline-hidden focus:ring-2 focus:ring-offset-2 transition-transform transform ${
             isSaving
               ? 'bg-blue-400 text-white cursor-not-allowed'
               : 'bg-blue-600 text-white hover:bg-blue-700 hover:scale-105 focus:ring-blue-500'

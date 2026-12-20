@@ -185,7 +185,7 @@ const PromptsEditor: React.FC = () => {
       )}
 
       {saveError && (
-        <div className="bg-red-100 border border-red-400 text-red-700 px-4 py-3 rounded relative mb-4 flex items-start justify-between gap-3" role="alert">
+        <div className="bg-red-100 border border-red-400 text-red-700 px-4 py-3 rounded-sm relative mb-4 flex items-start justify-between gap-3" role="alert">
           <span>{saveError} Your text is still in the editor.</span>
           <button type="button" className="shrink-0 underline" onClick={() => setSaveError(null)}>
             Dismiss
@@ -195,7 +195,7 @@ const PromptsEditor: React.FC = () => {
 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
         <div className="md:col-span-1">
-          <div className="bg-white dark:bg-gray-800 rounded-lg shadow p-4">
+          <div className="bg-white dark:bg-gray-800 rounded-lg shadow-sm p-4">
             <h2 className="text-xl font-semibold mb-4 text-gray-700 dark:text-gray-300">Available Prompts</h2>
             <ul>
               {Object.keys(prompts).sort().map((filename) => (
@@ -203,7 +203,7 @@ const PromptsEditor: React.FC = () => {
                   <button
                     type="button"
                     aria-current={selectedPrompt === filename ? 'true' : undefined}
-                    className={`w-full p-2 rounded text-left transition-colors duration-200 ${selectedPrompt === filename ? 'bg-blue-500 text-white' : 'hover:bg-gray-200 dark:hover:bg-gray-700 text-gray-800 dark:text-gray-300'}`}
+                    className={`w-full p-2 rounded-sm text-left transition-colors duration-200 ${selectedPrompt === filename ? 'bg-blue-500 text-white' : 'hover:bg-gray-200 dark:hover:bg-gray-700 text-gray-800 dark:text-gray-300'}`}
                     onClick={() => {
                       setSelectedPrompt(filename);
                       setSaveError(null);
@@ -224,7 +224,7 @@ const PromptsEditor: React.FC = () => {
 
         <div className="md:col-span-2">
           {selectedPrompt ? (
-            <div className="bg-white dark:bg-gray-800 rounded-lg shadow p-4">
+            <div className="bg-white dark:bg-gray-800 rounded-lg shadow-sm p-4">
               <h2 className="text-xl font-semibold mb-4 text-gray-700 dark:text-gray-300">
                 Editing: <span className="font-mono text-blue-600 dark:text-blue-400">{selectedPrompt}</span>
               </h2>
@@ -273,7 +273,7 @@ const PromptsEditor: React.FC = () => {
                   onClick={handleSave}
                   disabled={isSaving || !isDirty}
                   aria-busy={isSaving}
-                  className={`px-6 py-2 rounded-md font-semibold focus:outline-none focus:ring-2 focus:ring-offset-2 transition-transform transform ${
+                  className={`px-6 py-2 rounded-md font-semibold focus:outline-hidden focus:ring-2 focus:ring-offset-2 transition-transform transform ${
                     isSaving || !isDirty
                       ? 'bg-blue-400 text-white cursor-not-allowed'
                       : 'bg-blue-600 text-white hover:bg-blue-700 hover:scale-105 focus:ring-blue-500'
@@ -284,7 +284,7 @@ const PromptsEditor: React.FC = () => {
               </div>
             </div>
           ) : (
-            <div className="flex items-center justify-center h-full bg-white dark:bg-gray-800 rounded-lg shadow p-4 text-gray-500 dark:text-gray-400">
+            <div className="flex items-center justify-center h-full bg-white dark:bg-gray-800 rounded-lg shadow-sm p-4 text-gray-500 dark:text-gray-400">
               <p>Select a prompt from the list to start editing.</p>
             </div>
           )}

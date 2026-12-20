@@ -40,7 +40,7 @@ const DocumentsToProcess: React.FC<DocumentsToProcessProps> = ({
               type="checkbox"
               checked={allSelected}
               onChange={onToggleAll}
-              className="h-4 w-4 cursor-pointer rounded accent-primary"
+              className="h-4 w-4 cursor-pointer rounded-sm accent-primary"
             />
             {allSelected
               ? "All documents selected"

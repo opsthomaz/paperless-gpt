@@ -101,19 +101,19 @@ const AdhocAnalysis: React.FC = () => {
         <div className="flex justify-between items-center mb-4">
             <h2 className="text-2xl font-semibold text-gray-700 dark:text-gray-200">Documents to Analyze</h2>
             <div className="flex space-x-2">
-                <button type="button" onClick={handleSelectAll} className="bg-gray-200 dark:bg-gray-600 px-4 py-2 rounded">Select All</button>
-                <button type="button" onClick={handleSelectNone} className="bg-gray-200 dark:bg-gray-600 px-4 py-2 rounded">Select None</button>
+                <button type="button" onClick={handleSelectAll} className="bg-gray-200 dark:bg-gray-600 px-4 py-2 rounded-sm">Select All</button>
+                <button type="button" onClick={handleSelectNone} className="bg-gray-200 dark:bg-gray-600 px-4 py-2 rounded-sm">Select None</button>
             </div>
         </div>
         {loading ? (
           <p role="status">Loading documents...</p>
         ) : loadError ? (
-          <div role="alert" className="rounded border border-red-400 bg-red-50 p-4 text-red-700 dark:bg-gray-800 dark:text-red-400">
+          <div role="alert" className="rounded-sm border border-red-400 bg-red-50 p-4 text-red-700 dark:bg-gray-800 dark:text-red-400">
             <p>{loadError}</p>
             <button
               type="button"
               onClick={fetchDocuments}
-              className="mt-3 rounded bg-gray-200 px-4 py-2 text-gray-800 dark:bg-gray-600 dark:text-gray-100"
+              className="mt-3 rounded-sm bg-gray-200 px-4 py-2 text-gray-800 dark:bg-gray-600 dark:text-gray-100"
             >
               Try again
             </button>
@@ -147,21 +147,21 @@ const AdhocAnalysis: React.FC = () => {
           aria-labelledby="adhoc-prompt-heading"
           value={prompt}
           onChange={(e) => setPrompt(e.target.value)}
-          className="w-full h-48 p-2 border rounded dark:bg-gray-700 dark:border-gray-600"
+          className="w-full h-48 p-2 border rounded-sm dark:bg-gray-700 dark:border-gray-600"
         />
       </div>
 
       <div className="mb-6 flex justify-end items-center space-x-4">
         <button
           onClick={() => setPrompt(originalPrompt)}
-          className="bg-gray-300 dark:bg-gray-600 px-4 py-2 rounded hover:bg-gray-400 dark:hover:bg-gray-500"
+          className="bg-gray-300 dark:bg-gray-600 px-4 py-2 rounded-sm hover:bg-gray-400 dark:hover:bg-gray-500"
         >
           Reset to Default
         </button>
         <button
           onClick={handleStartAnalysis}
           disabled={processing || selectedDocuments.length === 0 || prompt.trim() === ''}
-          className="bg-blue-600 text-white px-4 py-2 rounded hover:bg-blue-700 disabled:bg-gray-400"
+          className="bg-blue-600 text-white px-4 py-2 rounded-sm hover:bg-blue-700 disabled:bg-gray-400"
         >
           {processing ? 'Analyzing...' : 'Start Analysis'}
         </button>
@@ -169,7 +169,7 @@ const AdhocAnalysis: React.FC = () => {
 
       <div className="mb-6">
         <h2 className="text-xl font-semibold mb-2">Analysis Result</h2>
-        <div aria-live="polite" className={`p-4 border rounded ${!analysisResult && !error ? 'bg-gray-200 dark:bg-gray-800 text-gray-500' : 'bg-gray-50 dark:bg-gray-700 dark:border-gray-600'}`}>
+        <div aria-live="polite" className={`p-4 border rounded-sm ${!analysisResult && !error ? 'bg-gray-200 dark:bg-gray-800 text-gray-500' : 'bg-gray-50 dark:bg-gray-700 dark:border-gray-600'}`}>
           {error ? (
             <pre className="whitespace-pre-wrap text-red-500">{error}</pre>
           ) : analysisResult ? (

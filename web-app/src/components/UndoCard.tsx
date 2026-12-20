@@ -36,10 +36,10 @@ const shouldWrapValue = (field: string): boolean => {
 
 const valueLayoutClass = (field: string): string => {
   if (field.toLowerCase() === 'tags') {
-    return 'break-all whitespace-normal [overflow-wrap:anywhere]';
+    return 'break-all whitespace-normal wrap-anywhere';
   }
   if (field.toLowerCase() === 'summary') {
-    return 'break-words whitespace-pre-wrap [overflow-wrap:anywhere]';
+    return 'wrap-break-word whitespace-pre-wrap wrap-anywhere';
   }
   return 'truncate overflow-hidden whitespace-nowrap';
 };
@@ -136,7 +136,7 @@ const UndoCard: React.FC<ModificationProps> = ({
               <div className="text-xs uppercase text-gray-500 dark:text-gray-400 font-semibold mb-1">
                 Date Modified
               </div>
-              <div className="break-words text-sm text-gray-700 dark:text-gray-300">
+              <div className="wrap-break-word text-sm text-gray-700 dark:text-gray-300">
                 {DateChanged && formatDate(DateChanged)}
               </div>
             </div>
@@ -160,7 +160,7 @@ const UndoCard: React.FC<ModificationProps> = ({
               <div className="text-xs uppercase text-gray-500 dark:text-gray-400 font-semibold mb-1">
                 Modified Field
               </div>
-              <div className="break-words text-sm text-gray-700 dark:text-gray-300">
+              <div className="wrap-break-word text-sm text-gray-700 dark:text-gray-300">
                 {ModField}
               </div>
             </div>
@@ -237,11 +237,11 @@ const UndoCard: React.FC<ModificationProps> = ({
               <div className="mt-3 grid min-w-0 gap-3 md:grid-cols-2">
                 <div className="min-w-0">
                   <div className="mb-1 text-xs font-semibold uppercase text-red-500 dark:text-red-400">Previous (full)</div>
-                  <pre className="max-h-96 overflow-auto whitespace-pre-wrap break-words rounded border border-line p-2 text-xs text-gray-700 dark:text-gray-300">{fullValues.previous}</pre>
+                  <pre className="max-h-96 overflow-auto whitespace-pre-wrap wrap-break-word rounded-sm border border-line p-2 text-xs text-gray-700 dark:text-gray-300">{fullValues.previous}</pre>
                 </div>
                 <div className="min-w-0">
                   <div className="mb-1 text-xs font-semibold uppercase text-green-500 dark:text-green-400">New (full)</div>
-                  <pre className="max-h-96 overflow-auto whitespace-pre-wrap break-words rounded border border-line p-2 text-xs text-gray-700 dark:text-gray-300">{fullValues.next}</pre>
+                  <pre className="max-h-96 overflow-auto whitespace-pre-wrap wrap-break-word rounded-sm border border-line p-2 text-xs text-gray-700 dark:text-gray-300">{fullValues.next}</pre>
                 </div>
               </div>
             )}
@@ -253,7 +253,7 @@ const UndoCard: React.FC<ModificationProps> = ({
             onClick={() => onUndo(ID)}
             disabled={undoState.disabled}
             variant={undoState.disabled ? 'secondary' : 'primary'}
-            className="h-auto min-h-9 w-full break-words py-2 text-center sm:w-40"
+            className="h-auto min-h-9 w-full wrap-break-word py-2 text-center sm:w-40"
             title={undoState.reason || undefined}
             aria-label={Undone ? `Undone on ${formatDate(UndoneDate)}` : undoState.reason ? `Undo not available for the ${ModField} change of document ${DocumentID}. ${undoState.reason}` : `Undo ${ModField} change for document ${DocumentID}`}
           >
@@ -267,12 +267,12 @@ const UndoCard: React.FC<ModificationProps> = ({
             )}
           </Button>
           {undoState.reason && (
-            <p className="undo-card__blocked break-words text-xs text-gray-500 dark:text-gray-400 sm:w-40">
+            <p className="undo-card__blocked wrap-break-word text-xs text-gray-500 dark:text-gray-400 sm:w-40">
               {undoState.reason}
             </p>
           )}
           {undoError && !Undone && (
-            <p role="alert" className="undo-card__error break-words text-xs text-red-500 dark:text-red-400 sm:w-40">
+            <p role="alert" className="undo-card__error wrap-break-word text-xs text-red-500 dark:text-red-400 sm:w-40">
               {undoError}
             </p>
           )}

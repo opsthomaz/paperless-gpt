@@ -57,7 +57,7 @@ const GenerationOptions: React.FC<GenerationOptionsProps> = ({
                 className={classNames(
                   "inline-flex cursor-pointer select-none items-center gap-1.5 rounded-full border px-3 py-1.5 text-sm",
                   "transition-colors duration-150 ease-out-quart",
-                  "focus-within:outline focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-primary",
+                  "focus-within:outline-solid focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-primary",
                   checked
                     ? "border-primary bg-primary-tint text-ink"
                     : "border-line text-muted hover:border-faint hover:text-ink"

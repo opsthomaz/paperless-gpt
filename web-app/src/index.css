@@ -1,67 +1,137 @@
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+@import 'tailwindcss';
+
+@custom-variant dark (&:is(.dark *));
+
+@theme {
+  --color-canvas: var(--color-canvas);
+
+  --color-surface-2: var(--color-surface-2);
+  --color-surface: var(--color-surface);
+
+  --color-line: var(--color-line);
+  --color-ink: var(--color-ink);
+  --color-muted: var(--color-muted);
+  --color-faint: var(--color-faint);
+
+  --color-primary: var(--color-primary);
+  --color-primary-hover: var(--color-primary-hover);
+  --color-primary-ink: var(--color-primary-ink);
+  --color-primary-tint: var(--color-primary-tint);
+
+  --color-pos: var(--color-pos);
+  --color-pos-tint: var(--color-pos-tint);
+
+  --color-neg: var(--color-neg);
+  --color-neg-tint: var(--color-neg-tint);
+
+  --color-warn: var(--color-warn);
+  --color-warn-tint: var(--color-warn-tint);
+
+  --shadow-card: var(--shadow-card);
+  --shadow-raised: var(--shadow-raised);
+
+  --text-xs: 0.75rem;
+  --text-xs--line-height: 1rem;
+  --text-sm: 0.875rem;
+  --text-sm--line-height: 1.25rem;
+  --text-base: 1rem;
+  --text-base--line-height: 1.5rem;
+  --text-lg: 1.1875rem;
+  --text-lg--line-height: 1.75rem;
+  --text-xl: 1.4375rem;
+  --text-xl--line-height: 2rem;
+
+  --ease-out-quart: cubic-bezier(0.25, 1, 0.5, 1);
+
+  --z-index-dropdown: 30;
+  --z-index-sticky: 40;
+  --z-index-modal-backdrop: 50;
+  --z-index-modal: 60;
+  --z-index-toast: 70;
+}
 
 /*
+  The default border color has changed to `currentcolor` in Tailwind CSS v4,
+  so we've added these compatibility styles to make sure everything still
+  looks the same as it did with Tailwind CSS v3.
+
+  If we ever want to remove these styles, we need to add an explicit border
+  color utility to any element that depends on these defaults.
+*/
+@layer base {
+  *,
+  ::after,
+  ::before,
+  ::backdrop,
+  ::file-selector-button {
+    border-color: var(--color-gray-200, currentcolor);
+  }
+}
+
+@layer utilities {
+  /*
  * Design tokens — two-layer system: OKLCH primitives live here as semantic CSS
  * variables, Tailwind maps them to utility names (see tailwind.config.js).
  * Dark is a first-class theme, not an inversion: depth comes from surface
  * lightness, accents are desaturated, ink weight is compensated.
  * Every fg/bg pair below is WCAG AA verified.
  */
-:root {
-  color-scheme: light;
+  :root {
+    color-scheme: light;
 
-  --color-canvas: oklch(97.5% 0.003 255); /* page background */
-  --color-surface: oklch(100% 0 0); /* cards, inputs */
-  --color-surface-2: oklch(95.5% 0.005 255); /* sidebar, panels, wells */
-  --color-line: oklch(90% 0.006 255); /* hairline borders */
-  --color-ink: oklch(23.5% 0.015 260); /* primary text */
-  --color-muted: oklch(45% 0.02 258); /* secondary text */
-  --color-faint: oklch(53% 0.02 258); /* metadata, timestamps */
+    --color-canvas: oklch(97.5% 0.003 255); /* page background */
+    --color-surface: oklch(100% 0 0); /* cards, inputs */
+    --color-surface-2: oklch(95.5% 0.005 255); /* sidebar, panels, wells */
+    --color-line: oklch(90% 0.006 255); /* hairline borders */
+    --color-ink: oklch(23.5% 0.015 260); /* primary text */
+    --color-muted: oklch(45% 0.02 258); /* secondary text */
+    --color-faint: oklch(53% 0.02 258); /* metadata, timestamps */
 
-  --color-primary: oklch(50% 0.16 255); /* actions, selection, focus */
-  --color-primary-hover: oklch(44% 0.17 255);
-  --color-primary-ink: oklch(100% 0 0); /* text on primary */
-  --color-primary-tint: oklch(94.5% 0.025 255); /* selected washes */
+    --color-primary: oklch(50% 0.16 255); /* actions, selection, focus */
+    --color-primary-hover: oklch(44% 0.17 255);
+    --color-primary-ink: oklch(100% 0 0); /* text on primary */
+    --color-primary-tint: oklch(94.5% 0.025 255); /* selected washes */
 
-  --color-pos: oklch(50% 0.13 150); /* diff: new / added / undo-after */
-  --color-pos-tint: oklch(95.5% 0.035 150);
-  --color-neg: oklch(50% 0.18 27); /* diff: old / removed / errors */
-  --color-neg-tint: oklch(95.5% 0.02 27);
-  --color-warn: oklch(50% 0.11 75); /* pending, attention */
-  --color-warn-tint: oklch(96% 0.03 85);
+    --color-pos: oklch(50% 0.13 150); /* diff: new / added / undo-after */
+    --color-pos-tint: oklch(95.5% 0.035 150);
+    --color-neg: oklch(50% 0.18 27); /* diff: old / removed / errors */
+    --color-neg-tint: oklch(95.5% 0.02 27);
+    --color-warn: oklch(50% 0.11 75); /* pending, attention */
+    --color-warn-tint: oklch(96% 0.03 85);
 
-  --shadow-card: 0 1px 2px oklch(20% 0.02 260 / 0.06), 0 1px 3px oklch(20% 0.02 260 / 0.08);
-  --shadow-raised: 0 4px 12px oklch(20% 0.02 260 / 0.1), 0 2px 4px oklch(20% 0.02 260 / 0.06);
-}
+    --shadow-card:
+      0 1px 2px oklch(20% 0.02 260 / 0.06), 0 1px 3px oklch(20% 0.02 260 / 0.08);
+    --shadow-raised:
+      0 4px 12px oklch(20% 0.02 260 / 0.1), 0 2px 4px oklch(20% 0.02 260 / 0.06);
+  }
 
-.dark {
-  color-scheme: dark;
+  .dark {
+    color-scheme: dark;
 
-  --color-canvas: oklch(17% 0.012 260);
-  --color-surface: oklch(21% 0.014 260);
-  --color-surface-2: oklch(25.5% 0.016 260);
-  --color-line: oklch(31% 0.015 260);
-  --color-ink: oklch(92% 0.01 255);
-  --color-muted: oklch(73% 0.02 255);
-  --color-faint: oklch(64% 0.02 255);
+    --color-canvas: oklch(17% 0.012 260);
+    --color-surface: oklch(21% 0.014 260);
+    --color-surface-2: oklch(25.5% 0.016 260);
+    --color-line: oklch(31% 0.015 260);
+    --color-ink: oklch(92% 0.01 255);
+    --color-muted: oklch(73% 0.02 255);
+    --color-faint: oklch(64% 0.02 255);
 
-  --color-primary: oklch(70% 0.13 255);
-  --color-primary-hover: oklch(75% 0.13 255);
-  --color-primary-ink: oklch(15% 0.02 260);
-  --color-primary-tint: oklch(27% 0.05 255);
+    --color-primary: oklch(70% 0.13 255);
+    --color-primary-hover: oklch(75% 0.13 255);
+    --color-primary-ink: oklch(15% 0.02 260);
+    --color-primary-tint: oklch(27% 0.05 255);
 
-  --color-pos: oklch(76% 0.13 150);
-  --color-pos-tint: oklch(26% 0.045 150);
-  --color-neg: oklch(72% 0.15 27);
-  --color-neg-tint: oklch(26% 0.035 27);
-  --color-warn: oklch(78% 0.12 75);
-  --color-warn-tint: oklch(27% 0.04 85);
+    --color-pos: oklch(76% 0.13 150);
+    --color-pos-tint: oklch(26% 0.045 150);
+    --color-neg: oklch(72% 0.15 27);
+    --color-neg-tint: oklch(26% 0.035 27);
+    --color-warn: oklch(78% 0.12 75);
+    --color-warn-tint: oklch(27% 0.04 85);
 
-  /* Dark elevation comes from surface lightness; shadows only ground overlays. */
-  --shadow-card: 0 0 0 1px oklch(31% 0.015 260 / 0.6);
-  --shadow-raised: 0 8px 24px oklch(0% 0 0 / 0.5);
+    /* Dark elevation comes from surface lightness; shadows only ground overlays. */
+    --shadow-card: 0 0 0 1px oklch(31% 0.015 260 / 0.6);
+    --shadow-raised: 0 8px 24px oklch(0% 0 0 / 0.5);
+  }
 }
 
 @layer base {

@@ -83,8 +83,8 @@ export default function TagSettings({
 
       {loading && (
         <div className="mt-5 space-y-2" aria-busy="true">
-          <div className="h-5 w-64 animate-pulse rounded bg-surface-2" />
-          <div className="h-4 w-full max-w-xl animate-pulse rounded bg-surface-2" />
+          <div className="h-5 w-64 animate-pulse rounded-sm bg-surface-2" />
+          <div className="h-4 w-full max-w-xl animate-pulse rounded-sm bg-surface-2" />
           <span className="sr-only">Loading tag settings…</span>
         </div>
       )}
@@ -102,7 +102,7 @@ export default function TagSettings({
               type="checkbox"
               checked={tagsAutoCreate}
               onChange={(event) => handleToggle(event.target.checked)}
-              className="mt-0.5 h-5 w-5 shrink-0 cursor-pointer rounded accent-primary"
+              className="mt-0.5 h-5 w-5 shrink-0 cursor-pointer rounded-sm accent-primary"
             />
             <span className="min-w-0">
               <span className="block text-sm font-medium">

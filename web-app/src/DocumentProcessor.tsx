@@ -549,8 +549,8 @@ const DocumentProcessor: React.FC = () => {
   if (loading && documents.length === 0 && phase === "select") {
     return (
       <div className="mx-auto max-w-7xl px-4 py-8 sm:px-6" aria-busy="true">
-        <div className="h-7 w-72 animate-pulse rounded bg-surface-2" />
-        <div className="mt-2 h-4 w-96 animate-pulse rounded bg-surface-2" />
+        <div className="h-7 w-72 animate-pulse rounded-sm bg-surface-2" />
+        <div className="mt-2 h-4 w-96 animate-pulse rounded-sm bg-surface-2" />
         <div className="mt-8 grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
           {Array.from({ length: 6 }).map((_, i) => (
             <div

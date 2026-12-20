@@ -37,7 +37,7 @@ const PageImage: React.FC<PageImageProps> = ({ documentId, pageIndex, singlePage
   const [failed, setFailed] = useState(false);
   if (failed) {
     return (
-      <div className="flex h-48 items-center justify-center rounded border border-line bg-surface-2">
+      <div className="flex h-48 items-center justify-center rounded-sm border border-line bg-surface-2">
         <DocumentIcon className="h-8 w-8 text-faint" aria-hidden="true" />
       </div>
     );
@@ -47,7 +47,7 @@ const PageImage: React.FC<PageImageProps> = ({ documentId, pageIndex, singlePage
       src={`./api/documents/${documentId}/pages/${pageIndex}/image`}
       alt={singlePage ? "Scan" : `Scan of page ${pageIndex + 1}`}
       loading="lazy"
-      className="w-full rounded border border-line bg-surface object-contain shadow-card"
+      className="w-full rounded-sm border border-line bg-surface object-contain shadow-card"
       onError={() => setFailed(true)}
     />
   );

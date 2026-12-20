@@ -47,7 +47,7 @@ const FieldRow: React.FC<FieldRowProps> = ({
               checked={!excluded}
               onChange={() => onToggleField(suggestion.id, fieldKey)}
               aria-label={`Apply suggested ${label.toLowerCase()}`}
-              className="h-3.5 w-3.5 cursor-pointer rounded accent-primary"
+              className="h-3.5 w-3.5 cursor-pointer rounded-sm accent-primary"
             />
             Apply
           </label>
@@ -59,7 +59,7 @@ const FieldRow: React.FC<FieldRowProps> = ({
           <span className="select-none text-neg" aria-hidden="true">
             −
           </span>
-          <span className="min-w-0 break-words text-muted line-through">
+          <span className="min-w-0 wrap-break-word text-muted line-through">
             <span className="sr-only">Current value: </span>
             {originalText}
           </span>
@@ -265,9 +265,9 @@ const SuggestionFields: React.FC<SuggestionFieldsProps> = ({
                       )
                     }
                     disabled={disabled}
-                    className="mt-0.5 h-4 w-4 cursor-pointer rounded accent-primary"
+                    className="mt-0.5 h-4 w-4 cursor-pointer rounded-sm accent-primary"
                   />
-                  <span className="min-w-0 break-words">
+                  <span className="min-w-0 wrap-break-word">
                     <span className="font-medium">{field.name}:</span>{" "}
                     {String(field.value)}
                   </span>

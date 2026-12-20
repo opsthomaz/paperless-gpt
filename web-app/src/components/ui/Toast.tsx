@@ -56,7 +56,7 @@ const Toast: React.FC<ToastProps> = ({ toast, onDismiss }) => {
         type="button"
         onClick={onDismiss}
         aria-label="Dismiss notification"
-        className="rounded p-0.5 text-faint hover:text-ink"
+        className="rounded-sm p-0.5 text-faint hover:text-ink"
       >
         <XMarkIcon className="h-4 w-4" aria-hidden="true" />
       </button>

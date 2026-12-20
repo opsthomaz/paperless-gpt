@@ -186,7 +186,7 @@ const CoverageTab: React.FC<CoverageTabProps> = ({ onToast }) => {
                 type="checkbox"
                 checked={onlyMissingPages}
                 onChange={(e) => setOnlyMissingPages(e.target.checked)}
-                className="h-4 w-4 rounded border-line"
+                className="h-4 w-4 rounded-sm border-line"
               />
               Only documents with missing pages
             </label>
@@ -229,7 +229,7 @@ const CoverageTab: React.FC<CoverageTabProps> = ({ onToast }) => {
                         aria-label="Select all listed documents"
                         checked={allSelected}
                         onChange={toggleAll}
-                        className="h-4 w-4 rounded border-line"
+                        className="h-4 w-4 rounded-sm border-line"
                       />
                     </th>
                     <th scope="col" className="px-3 py-2 font-medium">Document</th>
@@ -247,7 +247,7 @@ const CoverageTab: React.FC<CoverageTabProps> = ({ onToast }) => {
                           aria-label={`Select document ${row.document_id}`}
                           checked={selected.has(row.document_id)}
                           onChange={() => toggle(row.document_id)}
-                          className="h-4 w-4 rounded border-line"
+                          className="h-4 w-4 rounded-sm border-line"
                         />
                       </td>
                       <td className="max-w-xs px-3 py-2">
@@ -289,7 +289,7 @@ const CoverageTab: React.FC<CoverageTabProps> = ({ onToast }) => {
                             .
                           </p>
                         )}
-                        {row.reason && <p className="break-words">{row.reason}</p>}
+                        {row.reason && <p className="wrap-break-word">{row.reason}</p>}
                       </td>
                     </tr>
                   ))}
@@ -324,7 +324,7 @@ const CoverageTab: React.FC<CoverageTabProps> = ({ onToast }) => {
               type="checkbox"
               checked={classify}
               onChange={(e) => setClassify(e.target.checked)}
-              className="mt-0.5 h-4 w-4 rounded border-line"
+              className="mt-0.5 h-4 w-4 rounded-sm border-line"
             />
             <span>
               <span className="font-medium">Generate metadata again afterwards</span>

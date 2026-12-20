@@ -39,7 +39,7 @@ const renderDescription = (text: string): React.ReactNode =>
     part.startsWith("`") && part.endsWith("`") ? (
       <code
         key={i}
-        className="rounded bg-surface-2 px-1 py-0.5 font-mono text-[0.8em]"
+        className="rounded-sm bg-surface-2 px-1 py-0.5 font-mono text-[0.8em]"
       >
         {part.slice(1, -1)}
       </code>
@@ -238,7 +238,7 @@ const ConfigurationSection: React.FC = () => {
           {!config && !error && (
             <div className="mt-4 space-y-2" aria-busy="true">
               {[0, 1, 2].map((i) => (
-                <div key={i} className="h-14 animate-pulse rounded bg-surface-2" />
+                <div key={i} className="h-14 animate-pulse rounded-sm bg-surface-2" />
               ))}
               <span className="sr-only">Loading configuration…</span>
             </div>

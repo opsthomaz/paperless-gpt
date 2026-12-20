@@ -36,7 +36,7 @@ import {
 const CUSTOM_OPTION = "__custom__";
 
 const inputClass =
-  "w-full rounded-md border border-line bg-surface px-3 py-1.5 text-sm focus:border-primary focus:outline-none";
+  "w-full rounded-md border border-line bg-surface px-3 py-1.5 text-sm focus:border-primary focus:outline-hidden";
 
 // ---------------------------------------------------------------------------
 // Small presentational helpers
@@ -158,7 +158,7 @@ const ModeCard: React.FC<ModeCardProps> = ({
   <label
     className={classNames(
       "min-w-[260px] flex-1 cursor-pointer rounded-lg border p-4 transition-colors duration-150 ease-out-quart",
-      "focus-within:outline focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-primary",
+      "focus-within:outline-solid focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-primary",
       selected
         ? "border-primary bg-primary-tint"
         : "border-line hover:border-faint"
@@ -318,8 +318,8 @@ export default function LLMProviderSettings() {
         {heading}
         {loading ? (
           <div className="mt-5 space-y-2" aria-busy="true">
-            <div className="h-5 w-64 animate-pulse rounded bg-surface-2" />
-            <div className="h-4 w-full max-w-xl animate-pulse rounded bg-surface-2" />
+            <div className="h-5 w-64 animate-pulse rounded-sm bg-surface-2" />
+            <div className="h-4 w-full max-w-xl animate-pulse rounded-sm bg-surface-2" />
             <span className="sr-only">Loading AI provider settings…</span>
           </div>
         ) : (
@@ -348,7 +348,7 @@ export default function LLMProviderSettings() {
       {heading}
 
       {active.error && (
-        <p role="alert" className="mt-4 break-words text-sm text-neg">
+        <p role="alert" className="mt-4 wrap-break-word text-sm text-neg">
           <span className="font-semibold">
             {modeLabel(active.mode)} is selected but not running.
           </span>{" "}
@@ -497,7 +497,7 @@ export default function LLMProviderSettings() {
         <p
           role="status"
           className={classNames(
-            "mt-4 break-words text-sm",
+            "mt-4 wrap-break-word text-sm",
             testResult.ok ? "text-pos" : "text-neg"
           )}
         >
@@ -529,7 +529,7 @@ export default function LLMProviderSettings() {
             </p>
           )}
           {saveError && (
-            <p role="alert" className="break-words text-neg">
+            <p role="alert" className="wrap-break-word text-neg">
               {saveError}
             </p>
           )}

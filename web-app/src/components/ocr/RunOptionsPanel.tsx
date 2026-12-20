@@ -236,7 +236,7 @@ const RunOptionsPanel: React.FC<RunOptionsPanelProps> = ({
                   }
                   className={classNames(
                     "inline-flex h-9 cursor-pointer select-none items-center rounded-md border px-3 text-sm transition-colors duration-150 ease-out-quart",
-                    "focus-within:outline focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-primary",
+                    "focus-within:outline-solid focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-primary",
                     choice.disabled && "cursor-not-allowed opacity-50",
                     pdfChoice === choice.value
                       ? choice.value === "replace"
