@@ -1,0 +1,56 @@
+package main
+
+import (
+	"bytes"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
+)
+
+// A request body over the limit cannot be read to the end, so a handler that
+// decodes JSON answers with an error instead of buffering it all.
+func TestLimitRequestBody(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	api := router.Group("/api")
+	api.Use(limitRequestBody(64))
+	api.POST("/echo", func(c *gin.Context) {
+		var body map[string]string
+		if err := c.ShouldBindJSON(&body); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request payload"})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"length": len(body["value"])})
+	})
+	api.GET("/ping", func(c *gin.Context) { c.String(http.StatusOK, "pong") })
+
+	post := func(value string) *httptest.ResponseRecorder {
+		payload := []byte(`{"value":"` + value + `"}`)
+		req := httptest.NewRequest(http.MethodPost, "/api/echo", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	small := post("ok")
+	assert.Equal(t, http.StatusOK, small.Code)
+	assert.JSONEq(t, `{"length":2}`, small.Body.String())
+
+	large := post(strings.Repeat("x", 200))
+	assert.Equal(t, http.StatusBadRequest, large.Code)
+
+	// Requests without a body are unaffected.
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/ping", nil))
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, "pong", rec.Body.String())
+}
+
+func TestMaxAPIBodyBytes(t *testing.T) {
+	assert.EqualValues(t, 10*1024*1024, maxAPIBodyBytes)
+}

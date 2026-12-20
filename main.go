@@ -40,6 +40,10 @@ import (
 	"gorm.io/gorm"
 )
 
+// maxAPIBodyBytes caps the size of request bodies accepted by the /api endpoints
+// to avoid memory exhaustion from oversized JSON payloads.
+const maxAPIBodyBytes = 10 << 20 // 10 MiB
+
 // Global Variables and Constants
 var (
 
@@ -556,6 +560,9 @@ func main() {
 
 	// API routes
 	api := router.Group("/api")
+	// Cap request bodies so abusive callers can't exhaust memory with arbitrarily
+	// large JSON payloads (the JSON endpoints read the body fully).
+	api.Use(limitRequestBody(maxAPIBodyBytes))
 	{
 		api.GET("/documents", app.documentsHandler)
 		// http://localhost:8080/api/documents/544
@@ -833,6 +840,16 @@ func initLogger() {
 
 func (app *App) isOcrEnabled() bool {
 	return app.getOCRProvider() != nil
+}
+
+// limitRequestBody rejects request bodies larger than maxBytes: reading past
+// the limit fails, so a handler that decodes the body answers with an error
+// instead of buffering it all.
+func limitRequestBody(maxBytes int64) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBytes)
+		c.Next()
+	}
 }
 
 // ocrProviderLabel composes a human-readable description of the OCR provider
