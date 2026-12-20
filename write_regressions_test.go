@@ -113,8 +113,7 @@ func TestUpdateDocuments_FailedTriggerTagRemovalIsAnError(t *testing.T) {
 // The correspondent list is read page by page, also when paperless-ngx
 // builds its "next" links with its public address.
 func TestListCorrespondents_FollowsNextLinksOnTheConfiguredAddress(t *testing.T) {
-	var server *httptest.Server
-	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Query().Get("page") == "2" {
 			_, _ = w.Write([]byte(`{"results":[{"id":2,"name":"B","document_count":0}],"next":null}`))

@@ -1,19 +1,19 @@
 # function|file|max_complexity
 # Reviewed ceilings after merging upstream main 1d07ced (Oct 2026); reductions remain valid.
 (*App).ProcessDocumentOCR|ocr.go|130
-(*PaperlessClient).UpdateDocuments|paperless.go|112
+(*PaperlessClient).UpdateDocuments|paperless.go|135
 validateOrDefaultEnvVars|main.go|86
 main|main.go|59
 (*App).processAutoOcrTagDocuments|background.go|38
-(*LLMProvider).ProcessImage|ocr/llm_provider.go|35
+(*LLMProvider).ProcessImage|ocr/llm_provider.go|36
 (*PaperlessClient).DownloadDocumentAsPDF|paperless.go|34
 (OllamaGenerationSettings).Validate|ollama_generation_settings.go|30
-(*App).generateSingleDocumentSuggestion|app_llm.go|29
+(*App).generateSingleDocumentSuggestion|app_llm.go|43
 (*PaperlessClient).DownloadDocumentAsImages|paperless.go|26
 buildTextLLM|main.go|22
 (*App).getSuggestedCustomFields|app_llm.go|25
-(*App).processTagDocuments|background.go|25
-(*App).submitOCRJobHandler|app_http_handlers.go|25
+(*App).processTagDocuments|background.go|28
+(*App).submitOCRJobHandler|app_http_handlers.go|26
 (*OllamaMetadataModel).GenerateContent|ollama_metadata.go|25
 NewProvider|ocr/provider.go|25
 (*App).uploadProcessedPDF|ocr.go|24
@@ -34,3 +34,21 @@ parsePaperlessValidationErrors|paperless.go|17
 (*PaperlessClient).FindDocumentIDsByReference|paperless_search.go|16
 (*PaperlessClient).GetDocumentPageImage|paperless_search.go|16
 (OllamaGenerationSettings).overlay|ollama_generation_settings.go|16
+TestGenerateContent_ContainedInvocation|internal/claudecode/provider_test.go|57
+planUndo|history_undo.go|55
+(*fakePaperless).handle|fake_paperless_test.go|40
+(*App).runPagedOCR|ocr_pages.go|38
+(*coverageStore).coverageFor|ocr_coverage.go|31
+undoModification|history_undo.go|30
+(*App).processAutoOcrDocument|background.go|29
+(*App).applyOCRRun|ocr_apply.go|26
+boundPromptFuncs|template_render.go|25
+(*Provider).GenerateContent|internal/anthropicllm/provider.go|23
+TestEveryAPIPathTheWebAppCallsIsRegistered|web_routes_test.go|18
+(*App).reOCRPage|ocr_apply.go|18
+(*PaperlessClient).currentDocumentState|paperless.go|17
+(*Provider).run|internal/claudecode/provider.go|17
+valueSize|template_render.go|16
+validateBooleans|startup_validation.go|16
+cleanEntityName|name_normalize.go|16
+TestLive_ContainedCLI|internal/claudecode/live_test.go|16

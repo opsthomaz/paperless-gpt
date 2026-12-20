@@ -18,14 +18,11 @@ import (
 	"github.com/tmc/langchaingo/llms"
 )
 
-// scriptedLLM returns the given errors in order, then a successful answer. It
-// can declare that it classifies its errors, like the Anthropic and Claude CLI
-// providers do.
+// scriptedLLM returns the given errors in order, then a successful answer.
 type scriptedLLM struct {
-	errs       []error
-	classifies bool
-	calls      atomic.Int32
-	callTimes  []time.Time
+	errs      []error
+	calls     atomic.Int32
+	callTimes []time.Time
 }
 
 func (s *scriptedLLM) next() error {

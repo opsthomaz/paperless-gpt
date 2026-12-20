@@ -131,5 +131,5 @@ func luminanceHistogram(img image.Image, histogram *[256]int) {
 
 // luminance is the integer ITU-R BT.601 luma of an 8-bit RGB pixel.
 func luminance(r, g, b uint8) uint8 {
-	return uint8((299*uint32(r) + 587*uint32(g) + 114*uint32(b) + 500) / 1000)
+	return uint8((299*uint32(r) + 587*uint32(g) + 114*uint32(b) + 500) / 1000) // #nosec G115 -- at most (1000*255+500)/1000 = 255
 }

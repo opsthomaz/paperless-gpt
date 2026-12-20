@@ -136,7 +136,7 @@ func (client *PaperlessClient) ListDocumentsForCoverage(ctx context.Context) ([]
 			return nil, fmt.Errorf("error listing documents: %w", err)
 		}
 		body, readErr := io.ReadAll(resp.Body)
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		if readErr != nil {
 			return nil, fmt.Errorf("error listing documents: %w", readErr)
 		}

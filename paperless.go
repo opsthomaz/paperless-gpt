@@ -2786,11 +2786,11 @@ func (client *PaperlessClient) listNamedEntries(ctx context.Context, path string
 		}
 		if resp.StatusCode != http.StatusOK {
 			bodyBytes, _ := io.ReadAll(resp.Body)
-			resp.Body.Close()
+			_ = resp.Body.Close()
 			return nil, fmt.Errorf("error fetching %s: %d, %s", what, resp.StatusCode, string(bodyBytes))
 		}
 		err = json.NewDecoder(resp.Body).Decode(&page)
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		if err != nil {
 			return nil, err
 		}

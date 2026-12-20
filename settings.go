@@ -342,7 +342,7 @@ func writeFileDurably(path string, data []byte, perm os.FileMode) (err error) {
 	}
 	// Make the rename itself durable. Not every file system can flush a
 	// directory; the content is safe either way.
-	if d, openErr := os.Open(dir); openErr == nil {
+	if d, openErr := os.Open(dir); openErr == nil { // #nosec G304 -- dir is the directory of the settings file, not request input
 		_ = d.Sync()
 		_ = d.Close()
 	}
@@ -397,7 +397,7 @@ func loadSettings() {
 		// Keep what was there: the next save would otherwise overwrite the
 		// only copy of settings someone may want to repair by hand.
 		backupPath := settingsPath + ".invalid"
-		if backupErr := os.WriteFile(backupPath, data, 0600); backupErr != nil {
+		if backupErr := os.WriteFile(backupPath, data, 0600); backupErr != nil { // #nosec G703 -- fixed path next to the settings file
 			log.Warnf("Could not keep a copy of the unreadable settings file: %v", backupErr)
 		} else {
 			log.Warnf("The unreadable settings file was copied to %s", backupPath)

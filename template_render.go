@@ -189,19 +189,6 @@ func guardPromptFunc(name string, fn interface{}, state *promptRenderState) inte
 	}).Interface()
 }
 
-func toInt64(v interface{}) int64 {
-	rv := reflect.ValueOf(v)
-	switch rv.Kind() {
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return rv.Int()
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		return int64(rv.Uint()) // #nosec G115 -- only compared against small limits
-	case reflect.Float32, reflect.Float64:
-		return int64(rv.Float())
-	}
-	return 0
-}
-
 func abs64(n int64) int64 {
 	if n < 0 {
 		return -n

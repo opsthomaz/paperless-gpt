@@ -673,6 +673,6 @@ func TestHoldLLM_LeavesOtherOCRProvidersAlone(t *testing.T) {
 	app := &App{ocrProvider: other, ocrConfigBase: ocr.Config{Provider: "azure"}, ocrProcessMode: "image"}
 	app.holdLLM(personalSelection, fmt.Errorf("the CLI is missing"))
 	assert.Same(t, other, app.getOCRProvider())
-	_, err := app.getLLM().Call(context.Background(), "hi")
+	_, err := app.getLLM().GenerateContent(context.Background(), []llms.MessageContent{llms.TextParts(llms.ChatMessageTypeHuman, "hi")})
 	require.ErrorIs(t, err, llmerrors.ErrAccount)
 }
