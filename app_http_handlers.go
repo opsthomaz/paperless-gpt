@@ -504,43 +504,22 @@ func (app *App) submitOCRJobHandler(c *gin.Context) {
 		log.Warnf("Could not fetch document %d before OCR run: %v", documentID, err)
 	}
 
-	// Create a new job
-	jobID := generateJobID()
-	job := &Job{
-		ID:         jobID,
-		DocumentID: documentID,
-		Status:     "pending",
-		CreatedAt:  time.Now(),
-		UpdatedAt:  time.Now(),
-		Options:    options,
+	// Queue the run. A document that already has a job waiting or running
+	// gets that job back instead of a second one, and a full queue is
+	// answered at once instead of holding the request open.
+	jobID, duplicate, err := app.submitOCRJob(documentID, documentTitle, options)
+	if errors.Is(err, errOCRQueueFull) {
+		c.Header("Retry-After", "30")
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "The OCR job queue is full. Try again when some of the waiting runs have finished."})
+		return
 	}
-
-	run := &OCRRun{
-		JobID:            jobID,
-		DocumentID:       documentID,
-		DocumentTitle:    documentTitle,
-		Trigger:          "manual",
-		LimitPages:       options.LimitPages,
-		ProcessMode:      options.ProcessMode,
-		UploadPDF:        options.UploadPDF,
-		UploadMode:       options.UploadMode,
-		ReplaceOriginal:  options.ReplaceOriginal,
-		CopyMetadata:     options.CopyMetadata,
-		PromptOverridden: options.PromptOverride != "",
-		PromptOverride:   options.PromptOverride,
-		Provider:         app.getOCRProviderLabel(),
-		PDFAction:        "none",
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to queue the OCR job"})
+		return
 	}
-	if err := CreateOCRRun(app.Database, run); err != nil {
-		log.Warnf("Failed to persist OCR run for job %s: %v", jobID, err)
-	}
-
-	// Add job to store and queue
-	jobStore.addJob(job)
-	jobQueue <- job
 
 	// Return the job ID to the client
-	c.JSON(http.StatusAccepted, gin.H{"job_id": jobID})
+	c.JSON(http.StatusAccepted, gin.H{"job_id": jobID, "already_queued": duplicate})
 }
 
 // listOCRRunsHandler returns persisted OCR runs (the Activity log), newest
@@ -804,14 +783,10 @@ func (app *App) getAllJobsHandler(c *gin.Context) {
 // POST /api/ocr/jobs/:job_id/stop
 func (app *App) stopOCRJobHandler(c *gin.Context) {
 	jobID := c.Param("job_id")
-	jobCancellersMu.Lock()
-	cancel, exists := jobCancellers[jobID]
-	jobCancellersMu.Unlock()
-	if !exists {
-		c.JSON(http.StatusNotFound, gin.H{"error": "No running job with this ID"})
+	if !app.cancelOCRJob(jobID) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "No waiting or running job with this ID"})
 		return
 	}
-	cancel()
 	c.Status(http.StatusNoContent)
 }
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"sort"
 	"sync"
@@ -190,6 +191,140 @@ func (store *JobStore) progress(jobID string) (pagesDone, totalPages int) {
 	return 0, 0
 }
 
+// errOCRQueueFull is returned when no further manual OCR job can be queued.
+var errOCRQueueFull = errors.New("the OCR job queue is full")
+
+// ocrSubmitMu makes checking for a duplicate, checking for room and queueing
+// one step. Only submitters add to the queue, so room found here is still
+// there when the job is sent.
+var ocrSubmitMu sync.Mutex
+
+// activeJobForDocument returns the job of a document that is waiting or
+// running, if there is one.
+func (store *JobStore) activeJobForDocument(documentID int) *Job {
+	store.RLock()
+	defer store.RUnlock()
+	for _, job := range store.jobs {
+		if job.DocumentID == documentID && (job.Status == "pending" || job.Status == "in_progress") {
+			return job
+		}
+	}
+	return nil
+}
+
+// claimPendingJob moves a queued job to in_progress. It returns false when
+// the job was cancelled while it waited, so the worker drops it.
+func (store *JobStore) claimPendingJob(jobID string) bool {
+	store.Lock()
+	defer store.Unlock()
+	job, exists := store.jobs[jobID]
+	if !exists || job.Status != "pending" {
+		return false
+	}
+	job.Status = "in_progress"
+	job.UpdatedAt = time.Now()
+	logger.WithFields(jobLogFields(job)).Info("Job status updated")
+	return true
+}
+
+// cancelPendingJob marks a job that is still waiting as cancelled. It returns
+// false when the job is not waiting (any more).
+func (store *JobStore) cancelPendingJob(jobID string) bool {
+	store.Lock()
+	defer store.Unlock()
+	job, exists := store.jobs[jobID]
+	if !exists || job.Status != "pending" {
+		return false
+	}
+	job.Status = "cancelled"
+	job.Result = "Job cancelled by user"
+	job.UpdatedAt = time.Now()
+	logger.WithFields(jobLogFields(job)).Info("Job status updated")
+	return true
+}
+
+// submitOCRJob queues a manual OCR run for a document and records it as an
+// OCR run. It never blocks:
+//
+//   - a document that already has a job waiting or running (a manual one or
+//     an automatic one) gets no second job; the existing job's id is returned
+//     with duplicate set, so two requests cannot transcribe, and pay for, the
+//     same document at the same time;
+//   - when the queue is full it returns errOCRQueueFull instead of waiting
+//     for room.
+func (app *App) submitOCRJob(documentID int, documentTitle string, options OCROptions) (jobID string, duplicate bool, err error) {
+	ocrSubmitMu.Lock()
+	defer ocrSubmitMu.Unlock()
+
+	if active := jobStore.activeJobForDocument(documentID); active != nil {
+		return active.ID, true, nil
+	}
+	if len(jobQueue) >= cap(jobQueue) {
+		return "", false, errOCRQueueFull
+	}
+
+	jobID = generateJobID()
+	job := &Job{
+		ID:         jobID,
+		DocumentID: documentID,
+		Status:     "pending",
+		CreatedAt:  time.Now(),
+		UpdatedAt:  time.Now(),
+		Options:    options,
+	}
+	// The run record must exist before a worker can pick the job up.
+	run := &OCRRun{
+		JobID:            jobID,
+		DocumentID:       documentID,
+		DocumentTitle:    documentTitle,
+		Trigger:          "manual",
+		LimitPages:       options.LimitPages,
+		ProcessMode:      options.ProcessMode,
+		UploadPDF:        options.UploadPDF,
+		UploadMode:       options.UploadMode,
+		ReplaceOriginal:  options.ReplaceOriginal,
+		CopyMetadata:     options.CopyMetadata,
+		PromptOverridden: options.PromptOverride != "",
+		PromptOverride:   options.PromptOverride,
+		Provider:         app.getOCRProviderLabel(),
+		PDFAction:        "none",
+	}
+	if err := CreateOCRRun(app.Database, run); err != nil {
+		log.Warnf("Failed to persist OCR run for job %s: %v", jobID, err)
+	}
+
+	jobStore.addJob(job)
+	jobQueue <- job
+	return jobID, false, nil
+}
+
+// cancelOCRJob stops a manual OCR job: a running one through its context, a
+// waiting one by marking it cancelled so that no worker starts it. It
+// returns false when there is no such job to stop.
+func (app *App) cancelOCRJob(jobID string) bool {
+	jobCancellersMu.Lock()
+	cancel, running := jobCancellers[jobID]
+	jobCancellersMu.Unlock()
+	if running {
+		cancel()
+		return true
+	}
+	if jobStore.cancelPendingJob(jobID) {
+		finishOCRRunLogged(app, jobID, "cancelled", "Job cancelled by user before it started", 0, 0, "", "")
+		logger.Infof("Job cancelled while waiting: %s", jobID)
+		return true
+	}
+	// The worker may have claimed the job between the two checks.
+	jobCancellersMu.Lock()
+	cancel, running = jobCancellers[jobID]
+	jobCancellersMu.Unlock()
+	if running {
+		cancel()
+		return true
+	}
+	return false
+}
+
 func startWorkerPool(app *App, numWorkers int) {
 	for i := 0; i < numWorkers; i++ {
 		go func(workerID int) {
@@ -203,12 +338,20 @@ func startWorkerPool(app *App, numWorkers int) {
 }
 
 func processJob(app *App, job *Job) {
-	jobStore.updateJobStatus(job.ID, "in_progress", "")
-
 	jobCtx, cancel := context.WithCancel(context.Background())
+	// Register the canceller before the job counts as running, so a stop
+	// request always finds either a waiting job or a canceller.
 	jobCancellersMu.Lock()
 	jobCancellers[job.ID] = cancel
 	jobCancellersMu.Unlock()
+	if !jobStore.claimPendingJob(job.ID) {
+		cancel()
+		jobCancellersMu.Lock()
+		delete(jobCancellers, job.ID)
+		jobCancellersMu.Unlock()
+		logger.Infof("Job %s was cancelled before it started; skipping it", job.ID)
+		return
+	}
 	defer func() {
 		cancel()
 		jobCancellersMu.Lock()
@@ -248,6 +391,9 @@ func processJob(app *App, job *Job) {
 	finishOCRRunLogged(app, job.ID, "completed", "", pagesDone, totalPages, processedDoc.PDFAction, processedDoc.PDFDetail)
 	if err := PruneOCRRuns(app.Database, job.DocumentID); err != nil {
 		logger.Warnf("Failed to prune OCR runs for document %d: %v", job.DocumentID, err)
+	}
+	if !processedDoc.Complete && !processedDoc.Skipped {
+		logger.Warnf("Job %s finished, but the document is not complete (%s); its text cannot be applied to the document", job.ID, processedDoc.IncompleteReason)
 	}
 	logger.Infof("Job completed: %s", job.ID)
 }
