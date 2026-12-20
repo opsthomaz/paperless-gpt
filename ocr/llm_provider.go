@@ -63,6 +63,14 @@ func (p *LLMProvider) GetPrompt() string {
 	return p.prompt
 }
 
+// NewLLMProviderWithModel builds an LLM OCR provider around an existing model
+// client instead of creating one from the configuration. providerName decides
+// how the image is sent and whether in-band reasoning is stripped, exactly as
+// VISION_LLM_PROVIDER does.
+func NewLLMProviderWithModel(providerName, modelName string, model llms.Model, prompt string) *LLMProvider {
+	return &LLMProvider{provider: providerName, model: modelName, llm: model, prompt: prompt}
+}
+
 func newLLMProvider(config Config) (*LLMProvider, error) {
 	logger := log.WithFields(logrus.Fields{
 		"provider": config.VisionLLMProvider,

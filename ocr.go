@@ -2,14 +2,17 @@ package main
 
 import (
 	"context"
-	"encoding/json"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
+	"paperless-gpt/internal/llmerrors"
 	"paperless-gpt/ocr"
 
 	"github.com/gardar/ocrchestra/pkg/hocr"
@@ -47,6 +50,63 @@ type ProcessedDocument struct {
 	ReplacedOriginal bool   // true when the original document was successfully deleted and replaced
 	PDFAction        string // "none", "attached", "versioned", "replaced", "skipped", "failed" — what happened to the searchable PDF
 	PDFDetail        string // human-readable reason for "skipped"/"failed"
+
+	// Complete is the verdict of ocrCompleteness: every page of the document
+	// has a successfully stored result. Text may only be written to
+	// paperless-ngx, and the OCR-complete tag only be set, when it is true.
+	Complete bool
+	// IncompleteReason says why Complete is false ("limited to 4 of 10 pages").
+	IncompleteReason string
+	// Skipped is set when no OCR ran because the document is already done
+	// (it carries the OCR-complete tag, or its PDF has a text layer and
+	// PDF_SKIP_EXISTING_OCR is on). Text is then the document's own content.
+	Skipped bool
+	// TotalPages is the document's real page count, PagesStored the number of
+	// pages with a stored result.
+	TotalPages  int
+	PagesStored int
+	// NewPagesStored counts the pages this run transcribed itself (as opposed
+	// to pages taken over from an earlier run).
+	NewPagesStored int
+	// PageLimited says the only reason the run is not complete is the page
+	// limit (OCR_LIMIT_PAGES): running it again would end the same way.
+	PageLimited bool
+}
+
+// errOCRIncomplete is returned when something asks to write an OCR result to
+// paperless-ngx that does not cover every page of the document.
+var errOCRIncomplete = errors.New("the OCR result is not complete")
+
+// ocrWriteBack builds the update that writes a finished OCR run back to its
+// document: the text as content and the OCR-complete tag. It is the only
+// place that puts either into an update, and it refuses unless the run is
+// complete (see ocrCompleteness); a skipped run changes no content.
+// removeTags are the trigger tags to take off in the same update.
+func (app *App) ocrWriteBack(document Document, processed *ProcessedDocument, removeTags []string) (DocumentSuggestion, error) {
+	if processed == nil {
+		return DocumentSuggestion{}, fmt.Errorf("%w: no result", errOCRIncomplete)
+	}
+	if !processed.Complete && !processed.Skipped {
+		reason := processed.IncompleteReason
+		if reason == "" {
+			reason = "not every page was transcribed"
+		}
+		return DocumentSuggestion{}, fmt.Errorf("%w: %s", errOCRIncomplete, reason)
+	}
+	suggestion := DocumentSuggestion{
+		ID:               document.ID,
+		OriginalDocument: document,
+		RemoveTags:       removeTags,
+	}
+	if processed.Complete {
+		suggestion.SuggestedContent = processed.Text
+	}
+	if app.pdfOCRTagging && app.pdfOCRCompleteTag != "" {
+		suggestion.SuggestedTags = []string{app.pdfOCRCompleteTag}
+		suggestion.KeepOriginalTags = true
+		suggestion.AddTags = []string{app.pdfOCRCompleteTag}
+	}
+	return suggestion, nil
 }
 
 // HOCRCapable defines an interface for OCR providers that can generate hOCR
@@ -159,8 +219,9 @@ func (app *App) ProcessDocumentOCR(ctx context.Context, documentID int, options 
 			if containsTagCaseInsensitive(document.Tags, app.pdfOCRCompleteTag) {
 				docLogger.Infof("Document already has OCR complete tag '%s', skipping OCR processing", app.pdfOCRCompleteTag)
 				return &ProcessedDocument{
-					ID:   documentID,
-					Text: document.Content,
+					ID:      documentID,
+					Text:    document.Content,
+					Skipped: true,
 				}, nil
 			}
 		}
@@ -185,8 +246,9 @@ func (app *App) ProcessDocumentOCR(ctx context.Context, documentID int, options 
 				} else if ocrResult.HasOCR || ocrResult.HasLayerOCR {
 					docLogger.Infof("⚠️ Skipping OCR processing - detected existing OCR layers in PDF")
 					return &ProcessedDocument{
-						ID:   documentID,
-						Text: document.Content,
+						ID:      documentID,
+						Text:    document.Content,
+						Skipped: true,
 					}, nil
 				}
 			}
@@ -215,18 +277,24 @@ func (app *App) ProcessDocumentOCR(ctx context.Context, documentID int, options 
 	// Keep an explicit zero here: it means process every page.
 	pageLimit := options.LimitPages
 
-	var ocrTexts []string
 	var imageDataList [][]byte
 	var originalPDFData []byte
 	var totalPdfPages int
-	var imagePaths []string
-	var failedPages []int
-	var noText noTextPages
+	var fullText string
+	var outcome ocrRunOutcome
+	newPagesStored := 0
 
 	// Default process mode to app's ocrProcessMode if not set in options
 	processMode = options.ProcessMode
 	if processMode == "" {
 		processMode = app.ocrProcessMode
+	}
+
+	// The page outcome is recorded on the run however this function ends.
+	recordOutcome := func() {
+		if err := recordOCRRunOutcome(app.Database, jobID, outcome); err != nil {
+			docLogger.WithError(err).Warn("Failed to record the OCR run outcome")
+		}
 	}
 
 	if processMode == "whole_pdf" {
@@ -243,23 +311,16 @@ func (app *App) ProcessDocumentOCR(ctx context.Context, documentID int, options 
 
 		// Record the page total so progress reporting has a denominator
 		// (whole_pdf reports a single step, but the UI still divides by it).
-		if jobID != "" {
-			jobStore.Lock()
-			if job, exists := jobStore.jobs[jobID]; exists {
-				job.TotalPages = totalPdfPages
-			}
-			jobStore.Unlock()
-		}
+		jobStore.setTotalPages(jobID, totalPdfPages)
+		outcome.TotalPages = totalPdfPages
 
 		docLogger.WithFields(logrus.Fields{
 			"pdf_size":         len(originalPDFData),
 			"total_page_count": totalPdfPages,
 		}).Debug("Processing whole PDF document")
 
-		// Process the whole PDF in one go
-		result, err := provider.ProcessImage(ctx, originalPDFData, 0) // Page 0 indicates entire document
-		// There is no page to skip in this mode, so "skip" fails like "fail".
-		result, err, _ = applyDegeneratePagePolicy(result, err, docLogger)
+		// Process the whole PDF in one go; page 0 indicates the entire document.
+		text, _, genInfoJSON, err := transcribeOnce(ctx, provider, originalPDFData, 0, docLogger)
 		if err != nil {
 			if shouldFallbackWholePDF(err) {
 				docLogger.WithError(err).WithField("fallback_process_mode", "pdf").Warn("Whole-PDF OCR hit a provider limit, retrying in per-page PDF mode")
@@ -267,308 +328,159 @@ func (app *App) ProcessDocumentOCR(ctx context.Context, documentID int, options 
 				fallbackOptions.ProcessMode = "pdf"
 				return app.ProcessDocumentOCR(ctx, documentID, fallbackOptions, jobID)
 			}
+			outcome.IncompleteReason = "the document could not be transcribed"
+			recordOutcome()
 			return nil, fmt.Errorf("error performing OCR for document %d: %w", documentID, err)
 		}
-
-		if result == nil {
-			docLogger.Error("Got nil result from OCR provider")
-			return nil, fmt.Errorf("error performing OCR for document %d: nil result", documentID)
+		status := pageStatusOK
+		if ocr.IsShortPageText(text) {
+			// A short answer for a whole document: ask once more, then take
+			// the longer one. Short is not a failure (the pages may be blank).
+			docLogger.Info("The document's text is short; asking the provider once more")
+			secondText, _, secondInfo, secondErr := transcribeOnce(ctx, provider, originalPDFData, 0, docLogger)
+			if secondErr != nil {
+				outcome.IncompleteReason = "the document could not be transcribed"
+				recordOutcome()
+				return nil, fmt.Errorf("error performing OCR for document %d: %w", documentID, secondErr)
+			}
+			if ocr.CountLettersAndDigits(secondText) > ocr.CountLettersAndDigits(text) {
+				text, genInfoJSON = secondText, secondInfo
+			}
+			if ocr.IsShortPageText(text) {
+				status = pageStatusLowText
+				outcome.LowTextPages = []int{0}
+			}
 		}
-		if !ocr.IsMeaningfulOCRText(result.Text) {
-			return nil, fmt.Errorf("error performing OCR for document %d: OCR output was empty or non-actionable", documentID)
-		}
 
-		docLogger.WithField("content_length", len(result.Text)).
-			WithField("has_hocr_page", result.HOCRPage != nil).
-			Debug("OCR completed for full document")
-
-		ocrTexts = append(ocrTexts, result.Text)
+		docLogger.WithField("content_length", len(text)).Debug("OCR completed for full document")
+		fullText = text
 
 		// whole_pdf yields one combined text; store it as a single page result
 		// so the Playground can show and compare it like any other run.
-		var genInfoJSON string
-		if result.GenerationInfo != nil {
-			if b, err := json.Marshal(result.GenerationInfo); err == nil {
-				genInfoJSON = string(b)
-			}
-		}
-		if saveErr := SaveSingleOcrPageResult(app.Database, documentID, jobID, 0, result.Text, result.OcrLimitHit, genInfoJSON); saveErr != nil {
+		saveCtx, cancel := ocrSaveTimeoutContext(ctx)
+		saveErr := saveOCRPage(saveCtx, app.Database, OCRPageResult{
+			DocumentID: documentID, JobID: jobID, PageIndex: 0, Text: text, GenerationInfo: genInfoJSON, Status: status,
+		})
+		cancel()
+		if saveErr != nil {
 			docLogger.WithError(saveErr).Error("Failed to save OCR result to database")
+			outcome.IncompleteReason = "the document's text could not be stored"
+			recordOutcome()
+			return nil, fmt.Errorf("error storing the OCR result for document %d: %w", documentID, saveErr)
 		}
-		if jobID != "" {
-			jobStore.updatePagesDone(jobID, totalPdfPages)
-		}
-	} else if processMode == "pdf" {
-		// Process PDF pages individually
-		pdfPaths, pdfData, pdfPageCount, err := app.Client.DownloadDocumentAsPDF(ctx, documentID, pageLimit, true)
-		defer func() {
-			for _, pdfPath := range pdfPaths {
-				if err := os.Remove(pdfPath); err != nil {
-					docLogger.WithError(err).WithField("pdf_path", pdfPath).Warn("Failed to remove temporary PDF file")
-				}
-			}
-		}()
-		if err != nil {
-			return nil, fmt.Errorf("error downloading document PDFs for document %d: %w", documentID, err)
-		}
-
-		// Store the original PDF data
-		originalPDFData = pdfData
-		totalPdfPages = pdfPageCount
-
-		if jobID != "" {
-			jobStore.Lock()
-			if job, exists := jobStore.jobs[jobID]; exists {
-				job.TotalPages = totalPdfPages
-			}
-			jobStore.Unlock()
-		}
-
-		// Log the page count information
-		docLogger.WithFields(logrus.Fields{
-			"processed_page_count": len(pdfPaths),
-			"total_page_count":     totalPdfPages,
-			"limit_pages":          pageLimit,
-		}).Debug("Downloaded document PDFs")
-
-		for i, pdfPath := range pdfPaths {
-			pageLogger := docLogger.WithField("page", i+1)
-			pageLogger.Debug("Processing page")
-
-			// #nosec G304 -- pdfPath is returned by the app-controlled download cache layer.
-			pdfContent, err := os.ReadFile(pdfPath)
-			if err != nil {
-				return nil, fmt.Errorf("error reading PDF file for document %d, page %d: %w", documentID, i+1, err)
-			}
-
-			// Pass the page number (1-based index) to ProcessImage
-			result, err := provider.ProcessImage(ctx, pdfContent, i+1)
-			result, err, skipDegenerate := applyDegeneratePagePolicy(result, err, pageLogger)
-			if err != nil {
-				if skipFailedOCRPage(err, skipDegenerate, pageLogger) {
-					noText.note(err, skipDegenerate)
-					failedPages = append(failedPages, i+1)
-					if jobID != "" {
-						jobStore.updatePagesDone(jobID, i+1)
-					}
-					continue
-				}
-				return nil, fmt.Errorf("error performing OCR for document %d, page %d: %w", documentID, i+1, err)
-			}
-			if result == nil {
-				if ocrSkipFailedPages {
-					failedPages = append(failedPages, i+1)
-					if jobID != "" {
-						jobStore.updatePagesDone(jobID, i+1)
-					}
-					pageLogger.Warn("Got nil result from OCR provider; skipping page due to OCR_SKIP_FAILED_PAGES")
-					continue
-				}
-				pageLogger.Error("Got nil result from OCR provider")
-				return nil, fmt.Errorf("error performing OCR for document %d, page %d: nil result", documentID, i+1)
-			}
-			if !ocr.IsMeaningfulOCRText(result.Text) {
-				if ocrSkipFailedPages {
-					failedPages = append(failedPages, i+1)
-					if jobID != "" {
-						jobStore.updatePagesDone(jobID, i+1)
-					}
-					pageLogger.Warn("OCR returned empty or non-actionable text; skipping page due to OCR_SKIP_FAILED_PAGES")
-					continue
-				}
-				return nil, fmt.Errorf("error performing OCR for document %d, page %d: OCR output was empty or non-actionable", documentID, i+1)
-			}
-
-			pageLogger.WithField("has_hocr_page", result.HOCRPage != nil).
-				WithField("metadata", result.Metadata).
-				Debug("OCR completed for page")
-
-			ocrTexts = append(ocrTexts, result.Text)
-
-			if jobID != "" {
-				jobStore.updatePagesDone(jobID, i+1)
-			}
-
-			var genInfoJSON string
-			if result.GenerationInfo != nil {
-				if b, err := json.Marshal(result.GenerationInfo); err == nil {
-					genInfoJSON = string(b)
-				}
-			}
-			saveCtx, cancel := context.WithTimeout(ctx, ocrPageResultSaveTimeout)
-			saveErr := SaveSingleOcrPageResultWithContext(saveCtx, app.Database, documentID, jobID, i, result.Text, result.OcrLimitHit, genInfoJSON)
-			cancel()
-			if saveErr != nil {
-				pageLogger.WithError(saveErr).Error("Failed to save OCR page result to database")
-			}
-		}
+		// The provider was given the whole document and its answer was not
+		// cut off: every page is covered by the one stored result.
+		outcome.Complete = true
+		outcome.PagesStored = totalPdfPages
+		newPagesStored = totalPdfPages
+		jobStore.updatePagesDone(jobID, totalPdfPages)
+		recordOutcome()
 	} else {
-		// Process pages as images
-		// Assign, don't declare: the searchable PDF check after this branch
-		// counts the processed pages from the outer imagePaths (#1144).
-		var imgPageCount int
-		imagePaths, imgPageCount, err = app.Client.DownloadDocumentAsImages(ctx, documentID, pageLimit)
-		defer func() {
-			for _, imagePath := range imagePaths {
-				if err := os.Remove(imagePath); err != nil {
-					docLogger.WithError(err).WithField("image_path", imagePath).Warn("Failed to remove temporary image file")
-				}
-			}
-		}()
-		if err != nil {
-			return nil, fmt.Errorf("error downloading document images for document %d: %w", documentID, err)
-		}
-
-		totalPdfPages = imgPageCount
-
-		if jobID != "" {
-			jobStore.Lock()
-			if job, exists := jobStore.jobs[jobID]; exists {
-				job.TotalPages = totalPdfPages
-			}
-			jobStore.Unlock()
-		}
-
-		// Log the page count information
-		docLogger.WithFields(logrus.Fields{
-			"processed_page_count": len(imagePaths),
-			"total_page_count":     totalPdfPages,
-			"limit_pages":          pageLimit,
-		}).Debug("Downloaded document images")
-
-		// Pages that already carry good text can skip OCR. A searchable PDF
-		// or hOCR needs OCR coordinates for every page, so routing stays
-		// off when either is produced.
-		var routes []pageRoute
-		// A provider that produces hOCR builds it from every OCRed page; a
-		// routed page would be missing from it.
-		if options.UploadPDF || app.createLocalHOCR || app.createLocalPDF || hasHOCR {
-			if ocrSkipDigitalPages {
-				docLogger.Info("Page routing is off for this run: a searchable PDF or hOCR needs OCR on every page")
-			}
-		} else {
-			routes = app.planPageRouting(ctx, documentID, len(imagePaths), totalPdfPages, docLogger)
-		}
-
-		for i, imagePath := range imagePaths {
-			select {
-			case <-ctx.Done():
-				docLogger.Info("Job cancelled before processing page")
-				// Return partial results if cancelled
-				return &ProcessedDocument{
-					ID:   documentID,
-					Text: strings.Join(ocrTexts, "\n\n"),
-				}, ctx.Err()
-			default:
-			}
-
-			pageLogger := docLogger.WithField("page", i+1)
-			pageLogger.Debug("Processing page")
-
-			// #nosec G304 -- imagePath is returned by the app-controlled download cache layer.
-			imageContent, err := os.ReadFile(imagePath)
+		// Page by page: "pdf" sends single-page PDFs, "image" rendered pages.
+		var source ocrPageSource
+		if processMode == "pdf" {
+			pdfPaths, pdfData, pdfPageCount, err := app.Client.DownloadDocumentAsPDF(ctx, documentID, pageLimit, true)
+			pdfSource := &filePageSource{paths: pdfPaths, total: pdfPageCount}
 			if err != nil {
-				return nil, fmt.Errorf("error reading image file for document %d, page %d: %w", documentID, i+1, err)
+				pdfSource.Close()
+				return nil, fmt.Errorf("error downloading document PDFs for document %d: %w", documentID, err)
 			}
+			checksum := sha256.Sum256(pdfData)
+			pdfSource.checksum = hex.EncodeToString(checksum[:])
+			originalPDFData = pdfData
+			source = pdfSource
+		} else {
+			var err error
+			source, err = app.openImagePageSource(ctx, documentID, pageLimit)
+			if err != nil {
+				return nil, fmt.Errorf("error downloading document images for document %d: %w", documentID, err)
+			}
+		}
+		defer source.Close()
 
-			// Store image data for potential PDF generation
-			imageDataList = append(imageDataList, imageContent)
-
-			var result *ocr.OCRResult
-			if i < len(routes) && routes[i].UseTextLayer {
-				pageLogger.Infof("Using the page's own text layer instead of OCR (%s)", routes[i].Reason)
-				result = &ocr.OCRResult{
-					Text:     routes[i].Text,
-					Metadata: map[string]string{"provider": "text-layer", "page_routing": routes[i].Reason},
+		wantSearchablePDF := options.UploadPDF || app.createLocalHOCR || app.createLocalPDF || hasHOCR
+		pagedOptions := pagedOCROptions{
+			documentID:  documentID,
+			jobID:       jobID,
+			limitPages:  pageLimit,
+			concurrency: ocrPageConcurrency(),
+			tiles:       1,
+			// A searchable PDF or hOCR is built from the provider's answers
+			// of this very run, page after page: such a run transcribes every
+			// page itself and in order.
+			resume: !wantSearchablePDF,
+		}
+		if hasHOCR {
+			pagedOptions.concurrency = 1
+		}
+		if processMode == "image" {
+			if _, isLLM := provider.(*ocr.LLMProvider); isLLM {
+				pagedOptions.tiles = ocrPageTiles()
+			}
+			pagedOptions.keepImages = hasHOCR && (options.UploadPDF || (app.createLocalPDF && app.localPDFPath != ""))
+			// Pages that already carry good text can skip OCR. A searchable PDF
+			// or hOCR needs OCR coordinates for every page, so routing stays
+			// off when either is produced.
+			if wantSearchablePDF {
+				if ocrSkipDigitalPages {
+					docLogger.Info("Page routing is off for this run: a searchable PDF or hOCR needs OCR on every page")
 				}
 			} else {
-				// Pass the page number (1-based index) to ProcessImage
-				result, err = provider.ProcessImage(ctx, imageContent, i+1)
-				var skipDegenerate bool
-				result, err, skipDegenerate = applyDegeneratePagePolicy(result, err, pageLogger)
-				if err != nil {
-					if skipFailedOCRPage(err, skipDegenerate, pageLogger) {
-						noText.note(err, skipDegenerate)
-						failedPages = append(failedPages, i+1)
-						if jobID != "" {
-							jobStore.updatePagesDone(jobID, i+1)
-						}
-						continue
-					}
-					return nil, fmt.Errorf("error performing OCR for document %d, page %d: %w", documentID, i+1, err)
+				pagedOptions.routes = func(pages, totalPages int) []pageRoute {
+					return app.planPageRouting(ctx, documentID, pages, totalPages, docLogger)
 				}
 			}
-			if result == nil {
-				if ocrSkipFailedPages {
-					failedPages = append(failedPages, i+1)
-					if jobID != "" {
-						jobStore.updatePagesDone(jobID, i+1)
-					}
-					pageLogger.Warn("Got nil result from OCR provider; skipping page due to OCR_SKIP_FAILED_PAGES")
-					continue
+		}
+		tiles := pagedOptions.tiles
+		pagedOptions.fingerprint = func(checksum string) string {
+			return app.ocrRunFingerprint(checksum, processMode, options, tiles)
+		}
+
+		paged := app.runPagedOCR(ctx, provider, source, pagedOptions, docLogger)
+		totalPdfPages = paged.totalPages
+		newPagesStored = paged.newlyStored
+		outcome = paged.outcome(pageLimit)
+		recordOutcome()
+
+		docLogger.WithFields(logrus.Fields{
+			"total_page_count": paged.totalPages,
+			"limit_pages":      pageLimit,
+			"pages_stored":     len(paged.stored),
+			"pages_reused":     paged.reused,
+			"pages_failed":     len(paged.failed),
+		}).Info("OCR page processing finished")
+
+		if paged.abortErr != nil {
+			return nil, paged.abortErr
+		}
+		if len(paged.stored) == 0 && len(paged.failed) > 0 {
+			return nil, allPagesFailedError(documentID, paged.failed)
+		}
+		fullText = paged.text()
+		if pagedOptions.keepImages {
+			for index := 0; index < paged.totalPages; index++ {
+				if img, ok := paged.images[index]; ok {
+					imageDataList = append(imageDataList, img)
 				}
-				pageLogger.Error("Got nil result from OCR provider")
-				return nil, fmt.Errorf("error performing OCR for document %d, page %d: nil result", documentID, i+1)
-			}
-			if !ocr.IsMeaningfulOCRText(result.Text) {
-				if ocrSkipFailedPages {
-					failedPages = append(failedPages, i+1)
-					if jobID != "" {
-						jobStore.updatePagesDone(jobID, i+1)
-					}
-					pageLogger.Warn("OCR returned empty or non-actionable text; skipping page due to OCR_SKIP_FAILED_PAGES")
-					continue
-				}
-				return nil, fmt.Errorf("error performing OCR for document %d, page %d: OCR output was empty or non-actionable", documentID, i+1)
-			}
-
-			if jobID != "" {
-				jobStore.updatePagesDone(jobID, i+1)
-			}
-
-			pageLogger.WithField("has_hocr_page", result.HOCRPage != nil).
-				WithField("metadata", result.Metadata).
-				Debug("OCR completed for page")
-
-			ocrTexts = append(ocrTexts, result.Text)
-
-			var genInfoJSON string
-			if result.GenerationInfo != nil {
-				if b, err := json.Marshal(result.GenerationInfo); err == nil {
-					genInfoJSON = string(b)
-				}
-			}
-
-			saveCtx, cancel := context.WithTimeout(ctx, ocrPageResultSaveTimeout)
-			saveErr := SaveSingleOcrPageResultWithContext(saveCtx, app.Database, documentID, jobID, i, result.Text, result.OcrLimitHit, genInfoJSON)
-			cancel()
-			if saveErr != nil {
-				pageLogger.WithError(saveErr).Error("Failed to save OCR page result to database")
-				// Continue processing other pages even if saving fails for one
 			}
 		}
 	}
 
-	if len(failedPages) > 0 {
-		docLogger.WithFields(logrus.Fields{
-			"failed_page_count": len(failedPages),
-			"failed_pages":      failedPages,
-		}).Warn("OCR completed with failed pages")
-	}
-	if len(ocrTexts) == 0 {
-		return nil, allPagesFailedError(documentID, failedPages, noText)
-	}
-
-	fullText := strings.Join(ocrTexts, "\n\n")
-	if !ocr.IsMeaningfulOCRText(fullText) {
-		return nil, fmt.Errorf("OCR output was empty or non-actionable for document %d", documentID)
+	if !outcome.Complete {
+		docLogger.WithField("reason", outcome.IncompleteReason).Warn("OCR finished, but the document is not complete; its text will not be written to paperless-ngx")
 	}
 
 	// Create ProcessedDocument to hold all the results
 	processedDoc := &ProcessedDocument{
-		ID:        documentID,
-		Text:      fullText,
-		PDFAction: "none",
+		ID:               documentID,
+		Text:             fullText,
+		PDFAction:        "none",
+		Complete:         outcome.Complete,
+		IncompleteReason: outcome.IncompleteReason,
+		TotalPages:       outcome.TotalPages,
+		PagesStored:      outcome.PagesStored,
+		NewPagesStored:   newPagesStored,
+		PageLimited:      !outcome.Complete && len(outcome.FailedPages) == 0 && pageLimit > 0 && outcome.IncompleteReason == fmt.Sprintf("limited to %d of %d pages", pageLimit, outcome.TotalPages),
 	}
 
 	if options.UploadPDF && !hasHOCR {
@@ -607,22 +519,19 @@ func (app *App) ProcessDocumentOCR(ctx context.Context, documentID int, options 
 				// CREATE_LOCAL_PDF alone; per-run uploads must not depend on it.)
 				wantLocalPDF := app.createLocalPDF && app.localPDFPath != ""
 				if wantLocalPDF || options.UploadPDF {
-					processedPageCount := len(ocrTexts)
-					if processMode == "whole_pdf" {
-						processedPageCount = totalPdfPages
-					}
-
-					// SAFETY CHECK: Don't generate PDF if we're processing fewer pages than original document
-					if processedPageCount != totalPdfPages {
+					// SAFETY CHECK: a searchable PDF (which is uploaded with the
+					// OCR-complete tag) is only built from a complete run.
+					if !outcome.Complete {
 						docLogger.WithFields(logrus.Fields{
-							"processed_pages": processedPageCount,
-							"total_pages":     totalPdfPages,
-							"limit":           pageLimit,
-							"process_mode":    processMode,
-						}).Warn("Not generating PDF because fewer pages were processed than exist in the original document")
+							"pages_stored": outcome.PagesStored,
+							"total_pages":  totalPdfPages,
+							"limit":        pageLimit,
+							"process_mode": processMode,
+							"reason":       outcome.IncompleteReason,
+						}).Warn("Not generating PDF because the OCR run does not cover every page of the document")
 						if options.UploadPDF {
 							processedDoc.PDFAction = "skipped"
-							processedDoc.PDFDetail = fmt.Sprintf("Only %d of %d pages were processed (page limit); a searchable PDF needs the whole document.", processedPageCount, totalPdfPages)
+							processedDoc.PDFDetail = fmt.Sprintf("Only %d of %d pages were transcribed (%s); a searchable PDF needs the whole document.", outcome.PagesStored, totalPdfPages, outcome.IncompleteReason)
 						}
 					} else {
 						docLogger.Info("Applying OCR to PDF")
@@ -1018,12 +927,15 @@ func taskResultDetail(task map[string]interface{}) interface{} {
 // What to do with a page whose OCR output the provider rejected as degenerate
 // (see ocr.DegenerateOutputError), selected with OCR_DEGENERATE_PAGE_ACTION.
 const (
-	// Fail the document: it goes through the regular OCR failure handling and
-	// never receives the OCR-complete tag. The default.
+	// Fail the page and stop the run: the document goes through the regular
+	// OCR failure handling and never receives the OCR-complete tag. The default.
 	degeneratePageActionFail = "fail"
-	// Leave the page out, like a failed page under OCR_SKIP_FAILED_PAGES.
+	// Fail the page but go on with the other pages, like a failed page under
+	// OCR_SKIP_FAILED_PAGES. The page stays recorded as failed and the
+	// document is not complete.
 	degeneratePageActionSkip = "skip"
-	// Store the output anyway (the behavior before the check existed).
+	// Store the output anyway (the behavior before the check existed). An
+	// answer cut off at the token limit is never stored, whatever this says.
 	degeneratePageActionAccept = "accept"
 )
 
@@ -1034,51 +946,6 @@ func parseDegeneratePageAction(raw string) string {
 	default:
 		return degeneratePageActionFail
 	}
-}
-
-// applyDegeneratePagePolicy applies OCR_DEGENERATE_PAGE_ACTION to the outcome
-// of one provider call. Anything but a degenerate-output error passes through
-// unchanged. For a degenerate page it returns the rejected result (accept),
-// asks the caller to skip the page (skip), or keeps the error (fail).
-func applyDegeneratePagePolicy(result *ocr.OCRResult, err error, logger *logrus.Entry) (*ocr.OCRResult, error, bool) {
-	degenerate := ocr.AsDegenerateOutput(err)
-	if degenerate == nil {
-		return result, err, false
-	}
-	switch ocrDegeneratePageAction {
-	case degeneratePageActionAccept:
-		if degenerate.Result != nil {
-			logger.WithField("reason", degenerate.Reason).Warn("Storing degenerate OCR output because OCR_DEGENERATE_PAGE_ACTION=accept")
-			return degenerate.Result, nil, false
-		}
-	case degeneratePageActionSkip:
-		logger.WithField("reason", degenerate.Reason).Warn("Skipping page with degenerate OCR output because OCR_DEGENERATE_PAGE_ACTION=skip")
-		return nil, err, true
-	}
-	return result, err, false
-}
-
-// skipFailedOCRPage reports whether a page whose OCR call failed is left out
-// of the document instead of failing it. skipDegenerate is the verdict of
-// applyDegeneratePagePolicy. Without it a degenerate page is skipped only if
-// the model found no text on it at all (ocr.DegenerateOutputError.NoText):
-// OCR_SKIP_FAILED_PAGES is for pages without text, not for pages with garbage.
-func skipFailedOCRPage(err error, skipDegenerate bool, logger *logrus.Entry) bool {
-	if skipDegenerate {
-		return true
-	}
-	if !ocrSkipFailedPages {
-		return false
-	}
-	if degenerate := ocr.AsDegenerateOutput(err); degenerate != nil {
-		if !degenerate.NoText {
-			return false
-		}
-		logger.Warn("Vision model found no text on this page; skipping it due to OCR_SKIP_FAILED_PAGES")
-		return true
-	}
-	logger.WithError(err).Warn("OCR failed for page; skipping due to OCR_SKIP_FAILED_PAGES")
-	return true
 }
 
 // degenerateResultForReview turns a degenerate-output error into its rejected
@@ -1093,55 +960,42 @@ func degenerateResultForReview(result *ocr.OCRResult, err error, what string) (*
 	return result, err
 }
 
-// noTextPages counts the pages that OCR_SKIP_FAILED_PAGES left out because
-// the model found no text on them (see skipFailedOCRPage), and keeps the
-// first of those rejections.
-type noTextPages struct {
-	count int
-	first error
-}
-
-// note records the error of a page that skipFailedOCRPage left out, if it was
-// left out as a page without text. A page that OCR_DEGENERATE_PAGE_ACTION=skip
-// left out (skipDegenerate) is not counted.
-func (n *noTextPages) note(err error, skipDegenerate bool) {
-	if degenerate := ocr.AsDegenerateOutput(err); skipDegenerate || degenerate == nil || !degenerate.NoText {
-		return
+// allPagesFailedError is the error for a run in which every page that was
+// tried failed, so there is nothing to store. If all of them failed with
+// degenerate output the error stays one, so the callers give up on the
+// document at once (see ocrGiveUpReason).
+func allPagesFailedError(documentID int, failed map[int]error) error {
+	indexes := make([]int, 0, len(failed))
+	for index := range failed {
+		indexes = append(indexes, index)
 	}
-	n.count++
-	if n.first == nil {
-		n.first = err
+	sort.Ints(indexes)
+	for _, index := range indexes {
+		if ocr.AsDegenerateOutput(failed[index]) == nil {
+			return fmt.Errorf("OCR failed for all processed pages for document %d (first: page %d: %v)", documentID, indexes[0]+1, failed[indexes[0]])
+		}
 	}
-}
-
-// allPagesFailedError is the error for a document none of whose pages
-// produced text. If every one of them was left out because the model found no
-// text on it, the error stays a degenerate-output error: running the document
-// again would buy the same answer, so the callers give up on it at once, as
-// they do when such a page fails the document directly (see ocrGiveUpReason).
-func allPagesFailedError(documentID int, failedPages []int, noText noTextPages) error {
-	if noText.count > 0 && noText.count == len(failedPages) {
-		return fmt.Errorf("OCR failed for all processed pages for document %d: %w", documentID, noText.first)
-	}
-	return fmt.Errorf("OCR failed for all processed pages for document %d", documentID)
+	return fmt.Errorf("OCR failed for all processed pages for document %d: %w", documentID, failed[indexes[0]])
 }
 
 // ocrFailureCounts reports whether a failed OCR run counts against the
-// document. A shutdown or an unreachable provider never does. Degenerate
-// output always does, even with the retry budget switched off.
+// document. A shutdown, an unreachable provider and an account or service
+// problem of the LLM provider never do: they say nothing about the document.
+// Degenerate output always does, even with the retry budget switched off.
 func ocrFailureCounts(ctx context.Context, err error) bool {
-	if ctx.Err() != nil || isUnreachable(err) {
+	if ctx.Err() != nil || isUnreachable(err) || llmerrors.IsDocumentIndependent(err) {
 		return false
 	}
 	return ocrMaxRetries > 0 || ocr.AsDegenerateOutput(err) != nil
 }
 
 // ocrGiveUpReason reports whether a document is given up on after a failure
-// that counted, and why. Degenerate output is the exception to the retry
-// budget: the provider already regenerated the page, and re-running the whole
-// document would buy the same answer again.
+// that counted, and why. Degenerate output (a repetition loop, symbol noise,
+// commentary) is the exception to the retry budget: the provider already
+// regenerated the page, and asking again would buy the same answer. A cut-off
+// answer is not: the next attempt can come out shorter.
 func ocrGiveUpReason(err error, attempts int) (string, bool) {
-	if ocr.AsDegenerateOutput(err) != nil {
+	if ocr.AsDegenerateOutput(err) != nil && !errors.Is(err, llmerrors.ErrTruncated) {
 		return "OCR produced degenerate output", true
 	}
 	return fmt.Sprintf("OCR failed %d times", attempts), attempts >= ocrMaxRetries

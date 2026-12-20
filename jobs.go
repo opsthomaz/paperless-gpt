@@ -168,6 +168,18 @@ func (store *JobStore) updatePagesDone(jobID string, pagesDone int) {
 	}
 }
 
+// setTotalPages records the document's page count on a job.
+func (store *JobStore) setTotalPages(jobID string, totalPages int) {
+	if jobID == "" {
+		return
+	}
+	store.Lock()
+	defer store.Unlock()
+	if job, exists := store.jobs[jobID]; exists {
+		job.TotalPages = totalPages
+	}
+}
+
 // progress returns the current page counters of a job.
 func (store *JobStore) progress(jobID string) (pagesDone, totalPages int) {
 	store.RLock()
