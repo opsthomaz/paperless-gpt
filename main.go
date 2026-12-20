@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"paperless-gpt/internal/anthropicllm"
+	"paperless-gpt/internal/claudecode"
 	"paperless-gpt/internal/pdfrender"
 	"paperless-gpt/ocr"
 	"paperless-gpt/sanitize"
@@ -30,7 +32,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/sirupsen/logrus"
 	"github.com/tmc/langchaingo/llms"
-	"github.com/tmc/langchaingo/llms/anthropic"
 	"github.com/tmc/langchaingo/llms/mistral"
 	"github.com/tmc/langchaingo/llms/ollama"
 	"github.com/tmc/langchaingo/llms/openai"
@@ -994,17 +995,11 @@ func validateOrDefaultEnvVars() {
 		log.Fatal("Please set the LLM_PROVIDER environment variable.")
 	}
 
-	if visionLlmProvider != "" &&
-		visionLlmProvider != "openai" &&
-		visionLlmProvider != "ollama" &&
-		visionLlmProvider != "mistral" &&
-		visionLlmProvider != "googleai" &&
-		visionLlmProvider != "anthropic" {
-
-		log.Fatal("Please set the VISION_LLM_PROVIDER environment variable to 'openai', 'ollama', 'googleai', 'mistral' or 'anthropic'.")
+	if visionLlmProvider != "" && !isSupportedLLMProvider(visionLlmProvider) {
+		log.Fatal("Please set the VISION_LLM_PROVIDER environment variable to 'openai', 'ollama', 'googleai', 'mistral', 'anthropic' or 'claudecode'.")
 	}
-	if llmProvider != "openai" && llmProvider != "ollama" && llmProvider != "googleai" && llmProvider != "mistral" && llmProvider != "anthropic" {
-		log.Fatal("Please set the LLM_PROVIDER environment variable to 'openai', 'ollama', 'googleai', 'mistral' or 'anthropic'.")
+	if !isSupportedLLMProvider(llmProvider) {
+		log.Fatal("Please set the LLM_PROVIDER environment variable to 'openai', 'ollama', 'googleai', 'mistral', 'anthropic' or 'claudecode'.")
 	}
 
 	// Validate OCR provider if set
@@ -1202,6 +1197,17 @@ func validateOrDefaultEnvVars() {
 	}
 	if strings.ToLower(visionLlmProvider) == "ollama" && resolveVisionOllamaThink() != nil {
 		log.Infof("VISION_OLLAMA_THINK explicitly set to %t", *resolveVisionOllamaThink())
+	}
+}
+
+// isSupportedLLMProvider reports whether name is a value LLM_PROVIDER and
+// VISION_LLM_PROVIDER accept. The names are matched as written, in lower case.
+func isSupportedLLMProvider(name string) bool {
+	switch name {
+	case "openai", "ollama", "googleai", "mistral", "anthropic", "claudecode":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -1441,8 +1447,16 @@ func getRateLimitConfig(isVision bool) RateLimitConfig {
 	}
 }
 
-// createLLM creates the appropriate LLM client based on the provider
+// createLLM creates the classification LLM from the environment (LLM_PROVIDER /
+// LLM_MODEL). The runtime switcher uses buildTextLLM directly.
 func createLLM() (llms.Model, error) {
+	warnAboutOllamaOnlyLLMSettings()
+	return buildTextLLM(llmProvider, llmModel)
+}
+
+// warnAboutOllamaOnlyLLMSettings logs the LLM settings that are set in the
+// environment but have no effect because LLM_PROVIDER is not ollama.
+func warnAboutOllamaOnlyLLMSettings() {
 	if strings.ToLower(llmProvider) != "ollama" {
 		if temperature := os.Getenv("LLM_TEMPERATURE"); temperature != "" {
 			log.Warn("LLM_TEMPERATURE only applies when LLM_PROVIDER=ollama; ignoring")
@@ -1453,15 +1467,19 @@ func createLLM() (llms.Model, error) {
 			}
 		}
 	}
+}
 
-	switch strings.ToLower(llmProvider) {
+// buildTextLLM creates the rate-limited classification LLM for an explicit
+// provider/model pair.
+func buildTextLLM(provider, model string) (llms.Model, error) {
+	switch strings.ToLower(provider) {
 	case "mistral":
 		mistralApiKey := os.Getenv("MISTRAL_API_KEY")
 		if mistralApiKey == "" {
 			return nil, fmt.Errorf("Mistral API key is not set")
 		}
 		llm, err := mistral.New(
-			mistral.WithModel(llmModel),
+			mistral.WithModel(model),
 			mistral.WithAPIKey(mistralApiKey),
 		)
 		if err != nil {
@@ -1478,7 +1496,7 @@ func createLLM() (llms.Model, error) {
 		}
 
 		options := []openai.Option{
-			openai.WithModel(llmModel),
+			openai.WithModel(model),
 			openai.WithToken(token),
 			openai.WithHTTPClient(createCustomHTTPClient()),
 		}
@@ -1512,7 +1530,7 @@ func createLLM() (llms.Model, error) {
 		}
 		var config OllamaMetadataConfig
 		applyOllamaMetadataEnvironment(&config)
-		llm, err := newOllamaMetadataModel(host, llmModel, 0, nil, 0, ollamaHTTPClientWithTimeout(), config)
+		llm, err := newOllamaMetadataModel(host, model, 0, nil, 0, ollamaHTTPClientWithTimeout(), config)
 		if err != nil {
 			return nil, err
 		}
@@ -1531,7 +1549,7 @@ func createLLM() (llms.Model, error) {
 				}
 			}
 		}
-		provider, err := NewGoogleAIProvider(ctx, llmModel, apiKey, thinkingBudget)
+		provider, err := NewGoogleAIProvider(ctx, model, apiKey, thinkingBudget)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create GoogleAI provider: %w", err)
 		}
@@ -1542,27 +1560,36 @@ func createLLM() (llms.Model, error) {
 		// calls.
 		return NewRateLimitedLLM(provider, getRateLimitConfig(false)), nil
 	case "anthropic":
-		apiKey := os.Getenv("ANTHROPIC_API_KEY")
-		if apiKey == "" {
-			return nil, fmt.Errorf("ANTHROPIC_API_KEY is not set")
-		}
-		llm, err := anthropic.New(
-			anthropic.WithModel(llmModel),
-			anthropic.WithToken(apiKey),
-		)
+		// Native Anthropic provider (official SDK) rather than langchaingo's
+		// bundled client, which takes the thinking block of current Claude
+		// models for the answer and so returns empty text. The native provider
+		// reads the text blocks, sends no sampling parameters and streams.
+		llm, err := anthropicllm.New(model, os.Getenv("ANTHROPIC_API_KEY"))
 		if err != nil {
 			return nil, err
 		}
 
 		// Apply rate limiting with isVision=false
 		return NewRateLimitedLLM(llm, getRateLimitConfig(false)), nil
+	case "claudecode":
+		// Drives the Claude Code CLI, authenticated with a Claude subscription
+		// instead of an API key. High per-call overhead; see internal/claudecode.
+		return NewRateLimitedLLM(claudecode.NewFromEnv(model), getRateLimitConfig(false)), nil
 	default:
-		return nil, fmt.Errorf("unsupported LLM provider: %s (supported: openai, ollama, mistral, googleai, anthropic)", llmProvider)
+		return nil, fmt.Errorf("unsupported LLM provider: %s (supported: openai, ollama, mistral, googleai, anthropic, claudecode)", provider)
 	}
 }
 
+// createVisionLLM creates the rate-limited vision LLM client for the configured
+// VISION_LLM_PROVIDER / VISION_LLM_MODEL.
 func createVisionLLM() (llms.Model, error) {
-	switch strings.ToLower(visionLlmProvider) {
+	return buildVisionLLM(visionLlmProvider, visionLlmModel)
+}
+
+// buildVisionLLM creates the rate-limited vision LLM for an explicit
+// provider/model pair (nil, nil when the provider is empty or unknown).
+func buildVisionLLM(provider, model string) (llms.Model, error) {
+	switch strings.ToLower(provider) {
 	case "mistral":
 		mistralApiKey := os.Getenv("MISTRAL_API_KEY")
 		if mistralApiKey == "" {
@@ -1570,7 +1597,7 @@ func createVisionLLM() (llms.Model, error) {
 		}
 		llm, err := openai.New(
 			openai.WithToken(mistralApiKey),
-			openai.WithModel(visionLlmModel),
+			openai.WithModel(model),
 			openai.WithBaseURL("https://api.mistral.ai/v1"),
 		)
 		if err != nil {
@@ -1587,7 +1614,7 @@ func createVisionLLM() (llms.Model, error) {
 		}
 
 		options := []openai.Option{
-			openai.WithModel(visionLlmModel),
+			openai.WithModel(model),
 			openai.WithToken(token),
 			openai.WithHTTPClient(createCustomHTTPClient()),
 		}
@@ -1616,7 +1643,7 @@ func createVisionLLM() (llms.Model, error) {
 		return NewRateLimitedLLM(llm, getRateLimitConfig(true)), nil
 	case "ollama":
 		opts := []ollama.Option{
-			ollama.WithModel(visionLlmModel),
+			ollama.WithModel(model),
 			ollama.WithServerURL(resolveVisionOllamaHost()),
 		}
 		if ctxLenStr := os.Getenv("OLLAMA_CONTEXT_LENGTH"); ctxLenStr != "" {
@@ -1637,7 +1664,7 @@ func createVisionLLM() (llms.Model, error) {
 		// Apply rate limiting with isVision=true
 		return NewRateLimitedLLM(llm, getRateLimitConfig(true)), nil
 	case "googleai":
-		provider, err := ocr.NewGoogleAIProvider(context.Background(), visionLlmModel, os.Getenv("GOOGLEAI_API_KEY"), googleThinkingBudget)
+		provider, err := ocr.NewGoogleAIProvider(context.Background(), model, os.Getenv("GOOGLEAI_API_KEY"), googleThinkingBudget)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create GoogleAI provider: %w", err)
 		}
@@ -1645,20 +1672,17 @@ func createVisionLLM() (llms.Model, error) {
 		// Apply rate limiting with isVision=true
 		return NewRateLimitedLLM(provider, getRateLimitConfig(true)), nil
 	case "anthropic":
-		apiKey := os.Getenv("ANTHROPIC_API_KEY")
-		if apiKey == "" {
-			return nil, fmt.Errorf("ANTHROPIC_API_KEY is not set")
-		}
-		llm, err := anthropic.New(
-			anthropic.WithModel(visionLlmModel),
-			anthropic.WithToken(apiKey),
-		)
+		// Native Anthropic provider (official SDK); see buildTextLLM.
+		llm, err := anthropicllm.New(model, os.Getenv("ANTHROPIC_API_KEY"))
 		if err != nil {
 			return nil, err
 		}
 
 		// Apply rate limiting with isVision=true
 		return NewRateLimitedLLM(llm, getRateLimitConfig(true)), nil
+	case "claudecode":
+		// Drives the Claude Code CLI for vision; see buildTextLLM.
+		return NewRateLimitedLLM(claudecode.NewFromEnv(model), getRateLimitConfig(true)), nil
 	default:
 		log.Infoln("Vision LLM not enabled")
 		return nil, nil

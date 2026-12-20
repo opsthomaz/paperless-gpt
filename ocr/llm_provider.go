@@ -11,6 +11,8 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"paperless-gpt/internal/anthropicllm"
+	"paperless-gpt/internal/claudecode"
 	"paperless-gpt/internal/openrouterzdr"
 	"strconv"
 	"strings"
@@ -21,7 +23,6 @@ import (
 	"github.com/gabriel-vasile/mimetype"
 	"github.com/sirupsen/logrus"
 	"github.com/tmc/langchaingo/llms"
-	"github.com/tmc/langchaingo/llms/anthropic"
 	"github.com/tmc/langchaingo/llms/mistral"
 	"github.com/tmc/langchaingo/llms/ollama"
 	"github.com/tmc/langchaingo/llms/openai"
@@ -87,6 +88,9 @@ func newLLMProvider(config Config) (*LLMProvider, error) {
 	case "googleai":
 		logger.Debug("Initializing Google AI vision model")
 		model, err = NewGoogleAIProvider(context.Background(), config.VisionLLMModel, config.GoogleAIAPIKey, config.GoogleAIThinkingBudget)
+	case "claudecode":
+		logger.Debug("Initializing Claude Code vision provider (subscription-authenticated CLI)")
+		model = claudecode.NewFromEnv(config.VisionLLMModel)
 	default:
 		return nil, fmt.Errorf("unsupported vision LLM provider: %s", config.VisionLLMProvider)
 	}
@@ -608,14 +612,12 @@ func createMistralClient(config Config) (llms.Model, error) {
 	)
 }
 
-// createAnthropicClient creates a new Anthropic vision model client
+// createAnthropicClient creates a new Anthropic vision model client. It uses
+// the native anthropicllm provider (official SDK) rather than langchaingo's
+// bundled client, which takes the thinking block of current Claude models for
+// the answer and so returns empty text. The native provider reads the text
+// blocks, sends no sampling parameters and streams, which a large
+// VISION_LLM_MAX_TOKENS requires.
 func createAnthropicClient(config Config) (llms.Model, error) {
-	apiKey := os.Getenv("ANTHROPIC_API_KEY")
-	if apiKey == "" {
-		return nil, fmt.Errorf("Anthropic API key is not set")
-	}
-	return anthropic.New(
-		anthropic.WithModel(config.VisionLLMModel),
-		anthropic.WithToken(apiKey),
-	)
+	return anthropicllm.New(config.VisionLLMModel, os.Getenv("ANTHROPIC_API_KEY"))
 }

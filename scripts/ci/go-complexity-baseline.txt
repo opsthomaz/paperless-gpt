@@ -10,7 +10,7 @@ main|main.go|59
 (OllamaGenerationSettings).Validate|ollama_generation_settings.go|30
 (*App).generateSingleDocumentSuggestion|app_llm.go|29
 (*PaperlessClient).DownloadDocumentAsImages|paperless.go|26
-createLLM|main.go|26
+buildTextLLM|main.go|22
 (*App).getSuggestedCustomFields|app_llm.go|25
 (*App).processTagDocuments|background.go|25
 (*App).submitOCRJobHandler|app_http_handlers.go|25
@@ -19,7 +19,7 @@ NewProvider|ocr/provider.go|25
 (*App).uploadProcessedPDF|ocr.go|24
 (*GoogleAIProvider).GenerateContent|ocr/google_ai_client.go|23
 (*TongyiProvider).GenerateText|app_llm_tongyi.go|22
-createVisionLLM|main.go|22
+buildVisionLLM|main.go|22
 (*App).runWorkflowDocumentOCR|background.go|21
 applyOllamaMetadataEnvironment|ollama_config.go|21
 (*DoclingProvider).ProcessImage|ocr/docling_provider.go|20

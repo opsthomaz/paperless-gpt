@@ -42,7 +42,7 @@ func TestCreateAnthropicClient(t *testing.T) {
 			apiKey:      "",
 			config:      Config{VisionLLMModel: "claude-sonnet-4-5"},
 			wantErr:     true,
-			errContains: "Anthropic API key is not set",
+			errContains: "ANTHROPIC_API_KEY is not set",
 		},
 	}
 
@@ -97,7 +97,7 @@ func TestNewLLMProvider_Anthropic(t *testing.T) {
 				VisionLLMModel:    "claude-sonnet-4-5",
 			},
 			wantErr:     true,
-			errContains: "Anthropic API key is not set",
+			errContains: "ANTHROPIC_API_KEY is not set",
 		},
 	}
 
