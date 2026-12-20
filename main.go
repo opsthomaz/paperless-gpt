@@ -27,7 +27,6 @@ import (
 
 	"math"
 
-	"github.com/Masterminds/sprig/v3"
 	"github.com/fatih/color"
 	"github.com/gin-gonic/gin"
 	"github.com/sirupsen/logrus"
@@ -1407,7 +1406,7 @@ func loadTemplates() error {
 		}
 
 		// Parse and return the template
-		tmpl, err := template.New(name).Funcs(sprig.FuncMap()).Parse(string(content))
+		tmpl, err := template.New(name).Funcs(promptFuncMap()).Parse(string(content))
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse template '%s': %w", name, err)
 		}

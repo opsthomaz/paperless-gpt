@@ -7,8 +7,6 @@ import (
 	"strings"
 	"sync"
 	"text/template"
-
-	"github.com/Masterminds/sprig/v3"
 )
 
 // workflowTemplateCache caches compiled per-workflow templates so they are not
@@ -54,7 +52,7 @@ func getWorkflowTemplate(wf WorkflowConfig, promptName string, globalTmpl *templ
 	workflowTemplateCacheMu.RUnlock()
 
 	// Parse and cache.
-	tmpl, err := template.New(promptName).Funcs(sprig.FuncMap()).Parse(raw)
+	tmpl, err := template.New(promptName).Funcs(promptFuncMap()).Parse(raw)
 	if err != nil {
 		return nil, fmt.Errorf("workflow %q: invalid template for %q: %w", wf.ID, promptName, err)
 	}

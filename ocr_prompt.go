@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"fmt"
 	"text/template"
-
-	"github.com/Masterminds/sprig/v3"
 )
 
 // maxOCRExistingContentLen caps the existing-content reference injected into the
@@ -43,7 +41,7 @@ func renderOCRPromptOverride(override string, existingContent string) (string, e
 		existingContent = existingContent[:maxOCRExistingContentLen]
 	}
 
-	tmpl, err := template.New("ocr_prompt_override").Funcs(sprig.FuncMap()).Parse(override)
+	tmpl, err := template.New("ocr_prompt_override").Funcs(promptFuncMap()).Parse(override)
 	if err != nil {
 		return "", fmt.Errorf("invalid prompt override: %w", err)
 	}

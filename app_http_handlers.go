@@ -17,7 +17,6 @@ import (
 
 	"paperless-gpt/sanitize"
 
-	"github.com/Masterminds/sprig/v3"
 	"github.com/gin-gonic/gin"
 	"github.com/tmc/langchaingo/llms"
 )
@@ -74,7 +73,7 @@ func updatePromptsHandler(c *gin.Context) {
 	promptPath := filepath.Join("prompts", req.Filename)
 
 	// Validate template content
-	_, err := template.New(req.Filename).Option("missingkey=error").Funcs(sprig.FuncMap()).Parse(req.Content)
+	_, err := template.New(req.Filename).Option("missingkey=error").Funcs(promptFuncMap()).Parse(req.Content)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("Invalid template content: %v", err)})
 		return
@@ -1253,7 +1252,7 @@ func (app *App) analyzeDocumentsHandler(c *gin.Context) {
 	}
 
 	// Create a new template from the prompt string in the request
-	tmpl, err := template.New("adhoc-analysis").Funcs(sprig.FuncMap()).Parse(req.Prompt)
+	tmpl, err := template.New("adhoc-analysis").Funcs(promptFuncMap()).Parse(req.Prompt)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid prompt template"})
 		log.Errorf("Invalid prompt template: %v", err)

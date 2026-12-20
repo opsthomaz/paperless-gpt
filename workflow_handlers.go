@@ -11,7 +11,6 @@ import (
 	"strings"
 	"text/template"
 
-	"github.com/Masterminds/sprig/v3"
 	"github.com/gin-gonic/gin"
 )
 
@@ -255,7 +254,7 @@ func validatePromptTemplates(wf WorkflowConfig) error {
 		if key == "ocr_prompt" {
 			continue // checked by validateWorkflowOCRConfig, which renders it
 		}
-		if _, err := template.New(key).Funcs(sprig.FuncMap()).Parse(prompt); err != nil {
+		if _, err := template.New(key).Funcs(promptFuncMap()).Parse(prompt); err != nil {
 			return fmt.Errorf("%s does not parse: %w", key, err)
 		}
 	}
