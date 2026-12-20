@@ -121,8 +121,8 @@ func TestGenerateSuggestion_TruncatedOrRefusedFieldGetsNoSuggestion(t *testing.T
 		answer fieldAnswer
 		reason string
 	}{
-		{"provider reports truncation", fieldAnswer{err: fmt.Errorf("anthropic: %w", llmerrors.ErrTruncated)}, "cut off"},
-		{"provider reports refusal", fieldAnswer{err: fmt.Errorf("anthropic: %w", llmerrors.ErrRefused)}, "declined"},
+		{"provider reports truncation", fieldAnswer{err: fmt.Errorf("provider: %w", llmerrors.ErrTruncated)}, "cut off"},
+		{"provider reports refusal", fieldAnswer{err: fmt.Errorf("provider: %w", llmerrors.ErrRefused)}, "declined"},
 		{"stop reason max_tokens with partial text", fieldAnswer{text: "Fatura de ener", stopReason: "max_tokens"}, "cut off"},
 		{"stop reason length with partial text", fieldAnswer{text: "Fatura de ener", stopReason: "length"}, "cut off"},
 		{"stop reason refusal with text", fieldAnswer{text: "I can't help with that", stopReason: "refusal"}, "declined"},
