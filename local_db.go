@@ -66,8 +66,49 @@ func InitializeDB() *gorm.DB {
 	if err != nil {
 		log.Fatalf("Failed to migrate database schema: %v", err)
 	}
+	if err := migrateLegacyOCRPageResults(db); err != nil {
+		log.Fatalf("Failed to migrate stored OCR page results: %v", err)
+	}
 
 	return db
+}
+
+// legacyOCRPageUniqueIndex is the unique index on (document_id, page_index)
+// that an earlier schema of ocr_page_results had, when a document kept exactly
+// one row per page.
+const legacyOCRPageUniqueIndex = "idx_ocr_doc_page"
+
+// migrateLegacyOCRPageResults adapts page results written before OCR runs
+// were stored separately. It runs after AutoMigrate on every start and
+// changes nothing once a database is migrated.
+//
+// Page results are now kept per run (document, job, page), so the same page
+// of a document is stored once for every run. A database written by the
+// earlier schema still carries its unique index on (document_id, page_index),
+// which AutoMigrate leaves alone because the model no longer names it: with
+// it in place, the second OCR run of any document fails on its first page.
+//
+// The job_id column AutoMigrate adds is NULL on the existing rows, while the
+// queries address pre-run rows by an empty job_id. Left NULL, the rows would
+// stay in the table but never be found again.
+func migrateLegacyOCRPageResults(db *gorm.DB) error {
+	if db.Migrator().HasIndex(&OCRPageResult{}, legacyOCRPageUniqueIndex) {
+		if err := db.Migrator().DropIndex(&OCRPageResult{}, legacyOCRPageUniqueIndex); err != nil {
+			return err
+		}
+		log.Infof("Dropped the index %s: OCR page results are now stored per run", legacyOCRPageUniqueIndex)
+	}
+
+	// UpdateColumn leaves updated_at alone: the rows keep the time they were
+	// written, which also decides which run of a document is the latest.
+	result := db.Model(&OCRPageResult{}).Where("job_id IS NULL").UpdateColumn("job_id", "")
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected > 0 {
+		log.Infof("Marked %d stored OCR page results as belonging to no run", result.RowsAffected)
+	}
+	return nil
 }
 
 // InsertModification inserts a new modification record into the database
