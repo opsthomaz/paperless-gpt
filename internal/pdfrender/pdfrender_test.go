@@ -185,3 +185,39 @@ func TestAnalyzePage(t *testing.T) {
 	_, err = digital.AnalyzePage(5)
 	assert.Error(t, err)
 }
+
+// A document opened from a file renders the same pages as one opened from
+// memory, and releases the file on Close.
+func TestOpenFileRendersLikeOpen(t *testing.T) {
+	data, err := os.ReadFile("../../tests/pdf/five-pager.pdf")
+	require.NoError(t, err)
+	path := t.TempDir() + "/five-pager.pdf"
+	require.NoError(t, os.WriteFile(path, data, 0600))
+
+	fromFile, err := OpenFile(context.Background(), path)
+	require.NoError(t, err)
+	fromMemory := openBytes(t, data)
+
+	assert.Equal(t, fromMemory.NumPages(), fromFile.NumPages())
+	for _, page := range []int{0, 4} {
+		want, err := fromMemory.RenderDPI(page, 72)
+		require.NoError(t, err)
+		got, err := fromFile.RenderDPI(page, 72)
+		require.NoError(t, err)
+		assert.Equal(t, want.Bounds(), got.Bounds())
+		assert.True(t, bytes.Equal(want.Pix, got.Pix), "page %d renders identically from a file", page+1)
+	}
+	require.NoError(t, fromFile.Close())
+	// The file is closed: removing it must work on every platform.
+	require.NoError(t, os.Remove(path))
+}
+
+func TestOpenFileRejectsMissingAndEmptyFiles(t *testing.T) {
+	_, err := OpenFile(context.Background(), t.TempDir()+"/missing.pdf")
+	assert.Error(t, err)
+
+	empty := t.TempDir() + "/empty.pdf"
+	require.NoError(t, os.WriteFile(empty, nil, 0600))
+	_, err = OpenFile(context.Background(), empty)
+	assert.ErrorContains(t, err, "empty")
+}

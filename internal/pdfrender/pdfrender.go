@@ -11,6 +11,7 @@ import (
 	"image"
 	"image/draw"
 	"math"
+	"os"
 	"sync"
 	"time"
 
@@ -61,11 +62,46 @@ type Document struct {
 	instance pdfium.Pdfium
 	doc      references.FPDF_DOCUMENT
 	pages    int
+	// file is the open source file of a document opened with OpenFile; PDFium
+	// reads from it until the document is closed.
+	file *os.File
 }
 
 // Open parses a PDF held in memory. Waiting for a free PDFium instance stops
 // when ctx is done.
 func Open(ctx context.Context, data []byte) (*Document, error) {
+	return openDocument(ctx, &requests.OpenDocument{File: &data}, nil)
+}
+
+// OpenFile parses a PDF stored in a file without loading it into memory:
+// PDFium reads the parts it needs from the file while pages are rendered. A
+// scanned document of a few hundred megabytes therefore costs neither a copy
+// on the Go heap nor one in the renderer's memory. The file must stay in place
+// until Close.
+func OpenFile(ctx context.Context, path string) (*Document, error) {
+	// #nosec G304 -- the path is a temporary file written by the caller.
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("opening PDF file: %w", err)
+	}
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, fmt.Errorf("reading PDF file size: %w", err)
+	}
+	if info.Size() == 0 {
+		_ = file.Close()
+		return nil, fmt.Errorf("opening PDF: the file is empty")
+	}
+	doc, err := openDocument(ctx, &requests.OpenDocument{FileReader: file, FileReaderSize: info.Size()}, file)
+	if err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	return doc, nil
+}
+
+func openDocument(ctx context.Context, request *requests.OpenDocument, file *os.File) (*Document, error) {
 	// A free instance is handed out without looking at ctx, so a request
 	// that is already canceled must not start work.
 	if err := ctx.Err(); err != nil {
@@ -81,7 +117,7 @@ func Open(ctx context.Context, data []byte) (*Document, error) {
 	if err != nil {
 		return nil, fmt.Errorf("getting a PDFium instance: %w", err)
 	}
-	opened, err := instance.OpenDocument(&requests.OpenDocument{File: &data})
+	opened, err := instance.OpenDocument(request)
 	if err != nil {
 		_ = instance.Close()
 		return nil, fmt.Errorf("opening PDF: %w", err)
@@ -93,7 +129,7 @@ func Open(ctx context.Context, data []byte) (*Document, error) {
 		_ = instance.Close()
 		return nil, fmt.Errorf("counting pages: %w", err)
 	}
-	return &Document{instance: instance, doc: opened.Document, pages: count.PageCount}, nil
+	return &Document{instance: instance, doc: opened.Document, pages: count.PageCount, file: file}, nil
 }
 
 // NumPages returns the number of pages.
@@ -158,6 +194,11 @@ func (d *Document) Close() error {
 	_, err := d.instance.FPDF_CloseDocument(&requests.FPDF_CloseDocument{Document: d.doc})
 	if cerr := d.instance.Close(); err == nil {
 		err = cerr
+	}
+	if d.file != nil {
+		if cerr := d.file.Close(); err == nil {
+			err = cerr
+		}
 	}
 	return err
 }
