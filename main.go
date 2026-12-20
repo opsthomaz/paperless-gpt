@@ -93,6 +93,7 @@ var (
 	imageMaxTotalPixels           int // Will be read from IMAGE_MAX_TOTAL_PIXELS
 	imageMaxRenderDPI             int // Will be read from IMAGE_MAX_RENDER_DPI
 	imageMaxFileBytes             int // Will be read from IMAGE_MAX_FILE_BYTES
+	imageJPEGQuality              int // Will be read from IMAGE_JPEG_QUALITY (1-100); 0 keeps the built-in behaviour
 	createLocalHOCR               = os.Getenv("CREATE_LOCAL_HOCR") == "true"
 	createLocalPDF                = os.Getenv("CREATE_LOCAL_PDF") == "true"
 	localHOCRPath                 = os.Getenv("LOCAL_HOCR_PATH")
@@ -1148,6 +1149,12 @@ func validateOrDefaultEnvVars() {
 		}
 	}
 
+	quality, err := parseImageJPEGQuality(os.Getenv("IMAGE_JPEG_QUALITY"))
+	if err != nil {
+		log.Fatalf("%v", err)
+	}
+	imageJPEGQuality = quality
+
 	// Set default for hOCR output path
 	if localHOCRPath == "" && createLocalHOCR {
 		localHOCRPath = "/app/hocr"
@@ -1226,6 +1233,23 @@ func isSupportedLLMProvider(name string) bool {
 	default:
 		return false
 	}
+}
+
+// parseImageJPEGQuality reads IMAGE_JPEG_QUALITY, the JPEG quality used when
+// document pages are rendered to images for OCR. An empty value returns 0,
+// which keeps the built-in behaviour; otherwise the valid range is 1-100.
+func parseImageJPEGQuality(raw string) (int, error) {
+	if raw == "" {
+		return 0, nil
+	}
+	parsed, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid IMAGE_JPEG_QUALITY value: %w", err)
+	}
+	if parsed < 1 || parsed > 100 {
+		return 0, fmt.Errorf("IMAGE_JPEG_QUALITY must be between 1 and 100, got %d", parsed)
+	}
+	return parsed, nil
 }
 
 // documentLogger creates a logger with document context

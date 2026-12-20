@@ -75,6 +75,7 @@ var envRegistry = []EnvVar{
 	{Name: "GOOGLE_LOCATION", Category: "OCR", Secret: false, Default: "", Description: "Google Cloud region (e.g. `us`, `eu`). Required if OCR_PROVIDER is `google_docai`."},
 	{Name: "GOOGLE_PROCESSOR_ID", Category: "OCR", Secret: false, Default: "", Description: "Document AI processor ID. Required if OCR_PROVIDER is `google_docai`."},
 	{Name: "GOOGLE_PROJECT_ID", Category: "OCR", Secret: false, Default: "", Description: "Google Cloud project ID. Required if OCR_PROVIDER is `google_docai`."},
+	{Name: "IMAGE_JPEG_QUALITY", Category: "Processing & limits", Secret: false, Default: "", Description: "JPEG quality (1-100) for rendered page images. When the image exceeds `IMAGE_MAX_FILE_BYTES` the quality is lowered in steps of 5 down to 60 before the image is resized. Unset keeps the built-in behaviour (quality 75)."},
 	{Name: "IMAGE_MAX_FILE_BYTES", Category: "Processing & limits", Secret: false, Default: "10485760", Description: "Maximum JPEG file size in bytes for rendered page images. Images exceeding this are compressed or resized."},
 	{Name: "IMAGE_MAX_PIXEL_DIMENSION", Category: "Processing & limits", Secret: false, Default: "10000", Description: "Maximum pixels along any side when rendering document pages to images."},
 	{Name: "IMAGE_MAX_RENDER_DPI", Category: "Processing & limits", Secret: false, Default: "600", Description: "Maximum DPI used when rendering document pages to images."},

@@ -1853,9 +1853,19 @@ func (client *PaperlessClient) addSummaryNoteAndHistory(ctx context.Context, doc
 // hurt OCR), then a proportional resize as a last resort. It returns the
 // encoded bytes and the image actually encoded, which differs from the input
 // when it had to be resized.
+//
+// IMAGE_JPEG_QUALITY sets the quality of the first encode; the reduction then
+// starts below it, so the quality never rises above the configured value.
 func encodePageJPEG(img image.Image) (*bytes.Buffer, image.Image, error) {
+	quality := jpeg.DefaultQuality
+	reduceFrom := 85
+	if imageJPEGQuality > 0 {
+		quality = imageJPEGQuality
+		reduceFrom = imageJPEGQuality - 5
+	}
+
 	buf := &bytes.Buffer{}
-	if err := jpeg.Encode(buf, img, &jpeg.Options{Quality: jpeg.DefaultQuality}); err != nil {
+	if err := jpeg.Encode(buf, img, &jpeg.Options{Quality: quality}); err != nil {
 		return nil, nil, err
 	}
 	// A non-positive limit means "no limit". Without this guard the resize
@@ -1864,8 +1874,7 @@ func encodePageJPEG(img image.Image) (*bytes.Buffer, image.Image, error) {
 		return buf, img, nil
 	}
 
-	quality := jpeg.DefaultQuality
-	for q := 85; buf.Len() > imageMaxFileBytes && q >= 60; q -= 5 {
+	for q := reduceFrom; buf.Len() > imageMaxFileBytes && q >= 60; q -= 5 {
 		quality = q
 		buf.Reset()
 		if err := jpeg.Encode(buf, img, &jpeg.Options{Quality: q}); err != nil {
