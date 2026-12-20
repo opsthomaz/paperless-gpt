@@ -6,6 +6,7 @@ import (
 	stdlog "log"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"gorm.io/driver/sqlite"
@@ -34,8 +35,63 @@ type OCRPageResult struct {
 	Text           string `gorm:"size:1048576"`
 	OcrLimitHit    bool
 	GenerationInfo string `gorm:"type:TEXT"`
-	CreatedAt      time.Time
-	UpdatedAt      time.Time
+	// Status says how the page got its text (see the pageStatus constants).
+	// It is empty on rows written before statuses existed, which therefore
+	// never count as a stored page of a run.
+	Status string `gorm:"size:16"`
+	// ReusedFrom is the job id of the earlier run this row was copied from
+	// when a run resumed; empty for a page the run transcribed itself.
+	ReusedFrom string `gorm:"size:64"`
+	CreatedAt  time.Time
+	UpdatedAt  time.Time
+}
+
+// How a stored page got its text.
+const (
+	// pageStatusOK: transcribed by the OCR provider (or read from the page's
+	// own text layer).
+	pageStatusOK = "ok"
+	// pageStatusBlank: the rendered page shows nothing; the model was not asked.
+	pageStatusBlank = "blank"
+	// pageStatusLowText: the page is not blank, but two attempts returned
+	// fewer than ocr.MinPageTextChars letters and digits. The text is stored
+	// as it is and the page is flagged.
+	pageStatusLowText = "low_text"
+	// pageStatusManual: a person edited the text in the UI.
+	pageStatusManual = "manual"
+	// pageStatusReview: output of a single-page re-OCR that the page rules
+	// rejected. It is shown for review and does not count as stored until a
+	// person edits it.
+	pageStatusReview = "review"
+)
+
+// storedPageStatuses are the statuses of a page that counts as successfully
+// stored for the completeness check.
+var storedPageStatuses = []string{pageStatusOK, pageStatusBlank, pageStatusLowText, pageStatusManual}
+
+// DocumentFailure counts the consecutive failed attempts to process a
+// document in one background queue. It is persisted so that a restart does
+// not hand a failing document a fresh round of (paid) attempts.
+type DocumentFailure struct {
+	ID         uint   `gorm:"primaryKey"`
+	DocumentID int    `gorm:"uniqueIndex:idx_document_failure;not null"`
+	Kind       string `gorm:"uniqueIndex:idx_document_failure;size:16;not null"` // failureKindOCR or failureKindSuggestion
+	Count      int    `gorm:"not null"`
+	// FileChecksum identifies the file the failures were counted for. A
+	// different file starts a new count.
+	FileChecksum string `gorm:"size:64"`
+	LastError    string `gorm:"type:TEXT"`
+	UpdatedAt    time.Time
+}
+
+// OCRRequeue is a pending request to transcribe a document again. The request
+// itself travels as the OCR trigger tag on the document in paperless-ngx; this
+// row adds what a tag cannot carry: whether metadata is generated afterwards.
+// It is deleted when the document has been written back.
+type OCRRequeue struct {
+	DocumentID  int  `gorm:"primaryKey;autoIncrement:false"`
+	Classify    bool `gorm:"not null"`
+	RequestedAt time.Time
 }
 
 // InitializeDB initializes the SQLite database and migrates the schema
@@ -49,7 +105,10 @@ func InitializeDB() *gorm.DB {
 	dbPath := filepath.Join(dbDir, "modification_history.db")
 
 	// Connect to SQLite database
-	db, err := gorm.Open(sqlite.Open(dbPath), &gorm.Config{
+	// Pages of one document are stored by several goroutines, and manual and
+	// automatic runs overlap: wait for a competing writer instead of failing
+	// with "database is locked".
+	db, err := gorm.Open(sqlite.Open(dbPath+"?_busy_timeout=10000"), &gorm.Config{
 		Logger: gormlogger.New(stdlog.New(os.Stdout, "", stdlog.LstdFlags), gormlogger.Config{
 			SlowThreshold:             time.Second,
 			LogLevel:                  gormlogger.Silent,
@@ -62,7 +121,7 @@ func InitializeDB() *gorm.DB {
 	}
 
 	// Migrate the schema (create the tables if they don't exist)
-	err = db.AutoMigrate(&ModificationHistory{}, &OCRPageResult{}, &OCRRun{}, &PendingReview{})
+	err = db.AutoMigrate(&ModificationHistory{}, &OCRPageResult{}, &OCRRun{}, &PendingReview{}, &DocumentFailure{}, &OCRRequeue{})
 	if err != nil {
 		log.Fatalf("Failed to migrate database schema: %v", err)
 	}
@@ -176,35 +235,73 @@ func SaveSingleOcrPageResult(db *gorm.DB, docID int, jobID string, pageIdx int, 
 
 // SaveSingleOcrPageResultWithContext persists a page without outliving its OCR request.
 func SaveSingleOcrPageResultWithContext(ctx context.Context, db *gorm.DB, docID int, jobID string, pageIdx int, text string, ocrLimitHit bool, generationInfoJSON string) error {
+	return saveOCRPage(ctx, db, OCRPageResult{
+		DocumentID:     docID,
+		JobID:          jobID,
+		PageIndex:      pageIdx,
+		Text:           text,
+		OcrLimitHit:    ocrLimitHit,
+		GenerationInfo: generationInfoJSON,
+		Status:         pageStatusOK,
+	})
+}
+
+// ocrDBMu serializes the OCR pipeline's own database access. SQLite has one
+// writer at a time anyway; taking turns here keeps the pages that several
+// goroutines finish at once from running into each other's locks.
+var ocrDBMu sync.Mutex
+
+// saveOCRPage inserts or replaces the row of one page of one run. A nil
+// database stores nothing and is not an error (tests run without one).
+func saveOCRPage(ctx context.Context, db *gorm.DB, page OCRPageResult) error {
 	if db == nil {
 		return nil
 	}
+	ocrDBMu.Lock()
+	defer ocrDBMu.Unlock()
+	return saveOCRPageLocked(ctx, db, page)
+}
+
+// saveOCRPageLocked is saveOCRPage for callers that hold ocrDBMu.
+func saveOCRPageLocked(ctx context.Context, db *gorm.DB, page OCRPageResult) error {
 	db = db.WithContext(ctx)
-	var result OCRPageResult
-	tx := db.Where("document_id = ? AND job_id = ? AND page_index = ?", docID, jobID, pageIdx).First(&result)
+	var existing OCRPageResult
+	tx := db.Where("document_id = ? AND job_id = ? AND page_index = ?", page.DocumentID, page.JobID, page.PageIndex).First(&existing)
 	if tx.Error == nil {
-		result.Text = text
-		result.OcrLimitHit = ocrLimitHit
-		result.GenerationInfo = generationInfoJSON
-		return db.Save(&result).Error
-	} else if tx.Error != nil {
-		log.Debugf("SaveSingleOcrPageResult: db.First error: %v (is gorm.ErrRecordNotFound: %v)", tx.Error, errors.Is(tx.Error, gorm.ErrRecordNotFound))
-		if errors.Is(tx.Error, gorm.ErrRecordNotFound) {
-			result = OCRPageResult{
-				DocumentID:     docID,
-				JobID:          jobID,
-				PageIndex:      pageIdx,
-				Text:           text,
-				OcrLimitHit:    ocrLimitHit,
-				GenerationInfo: generationInfoJSON,
-			}
-			return db.Create(&result).Error
-		} else {
-			log.Errorf("Unexpected DB error in SaveSingleOcrPageResult: %v", tx.Error)
-			return tx.Error
-		}
+		existing.Text = page.Text
+		existing.OcrLimitHit = page.OcrLimitHit
+		existing.GenerationInfo = page.GenerationInfo
+		existing.Status = page.Status
+		existing.ReusedFrom = page.ReusedFrom
+		return db.Save(&existing).Error
 	}
-	return nil
+	if !errors.Is(tx.Error, gorm.ErrRecordNotFound) {
+		log.Errorf("Unexpected DB error while saving an OCR page result: %v", tx.Error)
+		return tx.Error
+	}
+	page.ID = 0
+	return db.Create(&page).Error
+}
+
+// storedOCRPages returns the pages of one run that count as successfully
+// stored, by page index. Rows of no run (job id "") never do: they were
+// written by an earlier version, for a different run and prompt.
+func storedOCRPages(db *gorm.DB, docID int, jobID string) (map[int]OCRPageResult, error) {
+	pages := map[int]OCRPageResult{}
+	if db == nil || jobID == "" {
+		return pages, nil
+	}
+	ocrDBMu.Lock()
+	defer ocrDBMu.Unlock()
+	var rows []OCRPageResult
+	if err := db.Where("document_id = ? AND job_id = ? AND status IN ?", docID, jobID, storedPageStatuses).
+		Order("page_index ASC").Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		pages[row.PageIndex] = row
+	}
+	return pages, nil
 }
 
 // GetOcrPageResults returns the stored pages of one run. An empty jobID means

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"sync"
 	"testing"
 	"text/template"
 
@@ -140,11 +142,15 @@ func (c *wholePDFFallbackClient) GetPermissions(ctx context.Context, doc *Docume
 }
 
 type wholePDFFallbackProvider struct {
-	pagesSeen []int
+	mu        sync.Mutex
+	pagesSeen []int // sorted: pages of one document are processed concurrently
 }
 
 func (p *wholePDFFallbackProvider) ProcessImage(ctx context.Context, imageContent []byte, pageNumber int) (*ocr.OCRResult, error) {
+	p.mu.Lock()
 	p.pagesSeen = append(p.pagesSeen, pageNumber)
+	sort.Ints(p.pagesSeen)
+	p.mu.Unlock()
 	if pageNumber == 0 {
 		return nil, fmt.Errorf("provider supports up to 1 page per request")
 	}

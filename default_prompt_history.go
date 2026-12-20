@@ -21,6 +21,7 @@ var previousDefaultPrompts = map[string][]string{
 	},
 	"ocr_prompt.tmpl": {
 		"96375d60e7074f9de2ae351a90dbcc3f4e21e833aa69fb314148cf95f0cc3db3",
+		"e3ebf97c12c4398b0631780ea01bbdbbd19799950aca0c8dad1b1ae7cf4e6659",
 	},
 	"tag_prompt.tmpl": {
 		"777ee47c0b8b8bb2c857f363a2e2a529a706e090e6fe5668aa3c9eb3cda05e23",

@@ -4,6 +4,7 @@ import {
   DocumentIcon,
   ExclamationTriangleIcon,
 } from "@heroicons/react/24/outline";
+import axios from "axios";
 import classNames from "classnames";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Document } from "../../DocumentProcessor";
@@ -12,7 +13,7 @@ import Modal from "../ui/Modal";
 import {
   OCRPage,
   OCRRun,
-  applyContent,
+  applyRun,
   fetchOCRPages,
   formatRunOptions,
   reOCRPage,
@@ -167,14 +168,17 @@ const RunResults: React.FC<RunResultsProps> = ({
     setApplying(true);
     setError(null);
     try {
-      await applyContent(document, combinedText);
+      await applyRun(document, selectedJobId, editedTexts);
       setShowApplyConfirm(false);
       onApplied(
         `Text applied to “${document.title}” — revert anytime in History.`
       );
     } catch (err) {
       console.error("Applying content failed:", err);
-      setError("Applying the text failed — nothing was written.");
+      // The server refuses a run that does not hold every page and says why.
+      const detail = axios.isAxiosError(err) && err.response?.data?.error;
+      setShowApplyConfirm(false);
+      setError(detail || "Applying the text failed — nothing was written.");
     } finally {
       setApplying(false);
     }
@@ -248,6 +252,24 @@ const RunResults: React.FC<RunResultsProps> = ({
         </div>
       </div>
 
+      {selectedRun.complete === false && (
+        <p role="status" className="mt-2 flex items-start gap-1.5 rounded-md border border-warn bg-warn-tint px-3 py-2 text-sm text-warn">
+          <ExclamationTriangleIcon className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>
+            This run does not cover the whole document
+            {selectedRun.incomplete_reason ? ` (${selectedRun.incomplete_reason})` : ""}. Its
+            text can only be applied once every page has text: run it again
+            without a page limit, re-OCR the missing pages, or type them in.
+          </span>
+        </p>
+      )}
+      {selectedRun.complete !== false && (selectedRun.low_text_pages || selectedRun.blank_pages) && (
+        <p className="mt-2 text-sm text-muted">
+          {selectedRun.blank_pages && `Blank pages: ${selectedRun.blank_pages}. `}
+          {selectedRun.low_text_pages &&
+            `Pages with little or no text after two attempts: ${selectedRun.low_text_pages} — worth a look.`}
+        </p>
+      )}
       {selectedRun.pdf_action === "attached" && (
         <p className="mt-2 flex items-center gap-1.5 text-sm text-pos">
           <CheckCircleIcon className="h-4 w-4" aria-hidden="true" />

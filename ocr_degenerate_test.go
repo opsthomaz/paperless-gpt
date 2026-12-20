@@ -61,6 +61,8 @@ func TestProcessDocumentOCR_DegeneratePagePolicy(t *testing.T) {
 
 	prevSkip, prevAction := ocrSkipFailedPages, ocrDegeneratePageAction
 	t.Cleanup(func() { ocrSkipFailedPages, ocrDegeneratePageAction = prevSkip, prevAction })
+	// One page at a time, so the order of the provider calls is the page order.
+	t.Setenv("OCR_PAGE_CONCURRENCY", "1")
 
 	noTextPage, everyPage := false, false
 	run := func(t *testing.T, mode string) (*ProcessedDocument, *degenerateOnPageProvider, error) {
@@ -85,20 +87,34 @@ func TestProcessDocumentOCR_DegeneratePagePolicy(t *testing.T) {
 	}
 
 	for _, mode := range []string{"image", "pdf"} {
-		t.Run(mode+": fail is the default even when failed pages are skipped", func(t *testing.T) {
-			// OCR_SKIP_FAILED_PAGES exists for pages without text (blank
-			// backs of duplex scans). It must not wave garbage through.
-			ocrSkipFailedPages = true
+		t.Run(mode+": fail stops the run at the degenerate page", func(t *testing.T) {
+			ocrSkipFailedPages = false
 			ocrDegeneratePageAction = parseDegeneratePageAction("")
 
 			processed, provider, err := run(t, mode)
 			require.Error(t, err)
 			assert.Nil(t, processed)
 			assert.NotNil(t, ocr.AsDegenerateOutput(err), "callers must be able to recognize the failure: %v", err)
-			assert.Equal(t, []int{1, 2, 3}, provider.pages, "the document fails at the degenerate page")
+			assert.Equal(t, []int{1, 2, 3}, provider.pages, "the run stops at the degenerate page")
 		})
 
-		t.Run(mode+": skip leaves the page out", func(t *testing.T) {
+		t.Run(mode+": with skipped failed pages the run goes on, but the document is not complete", func(t *testing.T) {
+			// OCR_SKIP_FAILED_PAGES must not be able to produce a document
+			// that looks complete: the garbage page stays a failed page.
+			ocrSkipFailedPages = true
+			ocrDegeneratePageAction = parseDegeneratePageAction("")
+
+			processed, provider, err := run(t, mode)
+			require.NoError(t, err)
+			assert.Equal(t, []int{1, 2, 3, 4, 5}, provider.pages)
+			assert.False(t, processed.Complete)
+			assert.Equal(t, "4 of 5 pages transcribed; page 3 failed", processed.IncompleteReason)
+			assert.Equal(t, 5, processed.TotalPages)
+			assert.Equal(t, 4, processed.PagesStored)
+			assert.NotContains(t, processed.Text, "rejected model output")
+		})
+
+		t.Run(mode+": skip goes on without the page, and the document is not complete", func(t *testing.T) {
 			ocrSkipFailedPages = false
 			ocrDegeneratePageAction = degeneratePageActionSkip
 
@@ -108,6 +124,8 @@ func TestProcessDocumentOCR_DegeneratePagePolicy(t *testing.T) {
 			assert.Contains(t, processed.Text, "page 2 scanned document text")
 			assert.Contains(t, processed.Text, "page 4 scanned document text")
 			assert.NotContains(t, processed.Text, "rejected model output")
+			assert.False(t, processed.Complete)
+			assert.Equal(t, "4 of 5 pages transcribed; page 3 failed", processed.IncompleteReason)
 		})
 
 		t.Run(mode+": accept stores the output as before", func(t *testing.T) {
@@ -117,66 +135,40 @@ func TestProcessDocumentOCR_DegeneratePagePolicy(t *testing.T) {
 			processed, _, err := run(t, mode)
 			require.NoError(t, err)
 			assert.Contains(t, processed.Text, "page 3 rejected model output")
+			assert.True(t, processed.Complete)
 		})
 
 		// A page the model found no text on is a page without text, not a
-		// page with garbage: OCR_SKIP_FAILED_PAGES leaves it out.
+		// page with garbage. It never fails the document, whatever the
+		// settings: it is asked for once more and then stored as it is.
 		for _, tc := range []struct {
 			name      string
 			skipPages bool
 			action    string
-			wantOK    bool
 		}{
-			{name: "fails the document by default", action: degeneratePageActionFail},
-			{name: "is left out when failed pages are skipped", skipPages: true, action: degeneratePageActionFail, wantOK: true},
-			{name: "is left out with action skip", action: degeneratePageActionSkip, wantOK: true},
-			{name: "is left out with action skip and skipped failed pages", skipPages: true, action: degeneratePageActionSkip, wantOK: true},
-			{name: "fails the document with action accept unless failed pages are skipped", action: degeneratePageActionAccept},
-			{name: "is left out with action accept and skipped failed pages", skipPages: true, action: degeneratePageActionAccept, wantOK: true},
+			{name: "by default", action: degeneratePageActionFail},
+			{name: "with skipped failed pages", skipPages: true, action: degeneratePageActionFail},
+			{name: "with action skip", action: degeneratePageActionSkip},
+			{name: "with action accept", action: degeneratePageActionAccept},
 		} {
-			t.Run(mode+": a page without text "+tc.name, func(t *testing.T) {
+			t.Run(mode+": a page without text is stored as a low-text page "+tc.name, func(t *testing.T) {
 				noTextPage = true
 				t.Cleanup(func() { noTextPage = false })
 				ocrSkipFailedPages = tc.skipPages
 				ocrDegeneratePageAction = tc.action
 
 				processed, provider, err := run(t, mode)
-				if !tc.wantOK {
-					require.Error(t, err)
-					assert.Nil(t, processed)
-					assert.Equal(t, []int{1, 2, 3}, provider.pages)
-					return
-				}
 				require.NoError(t, err)
-				assert.Equal(t, []int{1, 2, 3, 4, 5}, provider.pages)
+				assert.Equal(t, []int{1, 2, 3, 3, 4, 5}, provider.pages, "the page without text is asked for twice")
 				assert.Contains(t, processed.Text, "page 2 scanned document text")
 				assert.Contains(t, processed.Text, "page 4 scanned document text")
 				assert.NotContains(t, processed.Text, "page 3")
+				assert.True(t, processed.Complete, "a page without text does not make the document incomplete")
+				assert.Equal(t, 5, processed.PagesStored)
 			})
 		}
 
-		// A document with nothing but such pages has no text at all. It fails,
-		// and the failure stays degenerate output, so that it is given up on
-		// at once instead of being run again.
-		t.Run(mode+": a document of pages without text fails as degenerate", func(t *testing.T) {
-			noTextPage, everyPage = true, true
-			t.Cleanup(func() { noTextPage, everyPage = false, false })
-			ocrSkipFailedPages = true
-			ocrDegeneratePageAction = degeneratePageActionFail
-
-			processed, provider, err := run(t, mode)
-			require.Error(t, err)
-			assert.Nil(t, processed)
-			assert.Equal(t, []int{1, 2, 3, 4, 5}, provider.pages)
-			degenerate := ocr.AsDegenerateOutput(err)
-			require.NotNil(t, degenerate)
-			assert.True(t, degenerate.NoText)
-			reason, giveUp := ocrGiveUpReason(err, 1)
-			assert.True(t, giveUp)
-			assert.Equal(t, "OCR produced degenerate output", reason)
-		})
-
-		t.Run(mode+": a document of garbage pages that are skipped fails as before", func(t *testing.T) {
+		t.Run(mode+": a document of garbage pages fails as degenerate", func(t *testing.T) {
 			everyPage = true
 			t.Cleanup(func() { everyPage = false })
 			ocrSkipFailedPages = true
@@ -186,27 +178,21 @@ func TestProcessDocumentOCR_DegeneratePagePolicy(t *testing.T) {
 			require.Error(t, err)
 			assert.Nil(t, processed)
 			assert.Equal(t, []int{1, 2, 3, 4, 5}, provider.pages)
-			assert.Nil(t, ocr.AsDegenerateOutput(err))
+			require.NotNil(t, ocr.AsDegenerateOutput(err))
+			reason, giveUp := ocrGiveUpReason(err, 1)
+			assert.True(t, giveUp)
+			assert.Equal(t, "OCR produced degenerate output", reason)
 		})
 	}
 }
 
 func TestAllPagesFailedError(t *testing.T) {
-	noTextErr := fmt.Errorf("page 1: %w", &ocr.DegenerateOutputError{Reason: ocr.DegenerateReasonCommentary, NoText: true})
-	garbageErr := &ocr.DegenerateOutputError{Reason: ocr.DegenerateReasonRepetition}
+	garbage := &ocr.DegenerateOutputError{Reason: ocr.DegenerateReasonRepetition}
 
-	var noText noTextPages
-	noText.note(garbageErr, false)
-	noText.note(fmt.Errorf("timeout"), false)
-	noText.note(noTextErr, true)
-	assert.Zero(t, noText.count, "only pages without text that OCR_SKIP_FAILED_PAGES left out count")
-	assert.Nil(t, ocr.AsDegenerateOutput(allPagesFailedError(7, []int{1, 2, 3}, noText)))
-
-	noText.note(noTextErr, false)
-	noText.note(noTextErr, false)
-	assert.Equal(t, 2, noText.count)
-	assert.NotNil(t, ocr.AsDegenerateOutput(allPagesFailedError(7, []int{1, 2}, noText)))
-	assert.Nil(t, ocr.AsDegenerateOutput(allPagesFailedError(7, []int{1, 2, 3}, noText)), "a page that failed for another reason may succeed on a retry")
+	// Every page failed with degenerate output: the error stays degenerate.
+	assert.NotNil(t, ocr.AsDegenerateOutput(allPagesFailedError(7, map[int]error{0: garbage, 1: fmt.Errorf("page 2: %w", garbage)})))
+	// A page that failed for another reason may succeed on a retry.
+	assert.Nil(t, ocr.AsDegenerateOutput(allPagesFailedError(7, map[int]error{0: garbage, 1: fmt.Errorf("timeout")})))
 }
 
 func TestParseVisionLLMStopSequences(t *testing.T) {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"paperless-gpt/internal/llmerrors"
 	"regexp"
 	"strings"
 	"unicode"
@@ -73,6 +74,13 @@ func (e *DegenerateOutputError) Error() string {
 		return fmt.Sprintf("degenerate OCR output (%s)", e.Reason)
 	}
 	return fmt.Sprintf("degenerate OCR output (%s): %s", e.Reason, e.Detail)
+}
+
+// Is makes a token-limit rejection match llmerrors.ErrTruncated, so callers
+// handle a cut-off answer the same way whether the provider reported it as an
+// error or as a stop reason.
+func (e *DegenerateOutputError) Is(target error) bool {
+	return target == llmerrors.ErrTruncated && e.Reason == DegenerateReasonTokenLimit
 }
 
 // AsDegenerateOutput returns the DegenerateOutputError in err's chain, or nil.
@@ -150,7 +158,10 @@ func countLettersAndDigits(s string) int {
 // stopped at the completion-token cap. It returns an empty reason for output
 // that looks like a transcription.
 func degenerateOCRReason(text string, commentaryChars int, limitHit bool) (reason, detail string) {
-	if limitHit && text != "" {
+	if limitHit {
+		// With or without text: an answer cut off at the cap is not the page.
+		// A thinking model that spent the whole budget on reasoning returns no
+		// text at all, which must not pass for a blank page.
 		return DegenerateReasonTokenLimit, "generation stopped at the completion-token cap"
 	}
 	if commentaryChars > 0 {

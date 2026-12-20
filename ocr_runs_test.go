@@ -19,7 +19,7 @@ func newOCRRunTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
 	db, err := gorm.Open(sqlite.Open("file::memory:"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&ModificationHistory{}, &OCRPageResult{}, &OCRRun{}))
+	require.NoError(t, db.AutoMigrate(&ModificationHistory{}, &OCRPageResult{}, &OCRRun{}, &DocumentFailure{}, &OCRRequeue{}))
 	return db
 }
 
@@ -184,22 +184,23 @@ func TestSubmitOCRJobHandlerValidation(t *testing.T) {
 	w = post(`{"limit_pages": 2, "process_mode": "image"}`)
 	require.Equal(t, http.StatusAccepted, w.Code)
 
-	var resp map[string]string
+	var resp struct {
+		JobID         string `json:"job_id"`
+		AlreadyQueued bool   `json:"already_queued"`
+	}
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
-	require.NotEmpty(t, resp["job_id"])
+	require.NotEmpty(t, resp.JobID)
+	assert.False(t, resp.AlreadyQueued)
 
-	run, err := GetOCRRunByJobID(db, resp["job_id"])
+	run, err := GetOCRRunByJobID(db, resp.JobID)
 	require.NoError(t, err)
 	assert.Equal(t, "manual", run.Trigger)
 	assert.Equal(t, 2, run.LimitPages)
 	assert.Equal(t, "image", run.ProcessMode)
 
 	// Drain the job the valid submission enqueued so no worker picks it up
-	// in other tests.
-	select {
-	case <-jobQueue:
-	default:
-	}
+	// in other tests, and take it out of the store so document 12 is free.
+	resetOCRJobQueue(t)
 }
 
 func TestUpdateOCRDefaultsRejectsUploadWithoutHOCR(t *testing.T) {

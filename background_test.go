@@ -42,6 +42,8 @@ type mockDocumentProcessor struct {
 	mockText  string
 	mockErr   error         // returned for every document while non-nil
 	perDocErr map[int]error // returned for specific documents while set
+	// processed, when set, builds the result instead of the complete default.
+	processed func(documentID int) *ProcessedDocument
 }
 
 func (m *mockDocumentProcessor) ProcessDocumentOCR(ctx context.Context, documentID int, options OCROptions, jobID string) (*ProcessedDocument, error) {
@@ -51,9 +53,13 @@ func (m *mockDocumentProcessor) ProcessDocumentOCR(ctx context.Context, document
 	if m.mockErr != nil {
 		return nil, m.mockErr
 	}
+	if m.processed != nil {
+		return m.processed(documentID), nil
+	}
 	return &ProcessedDocument{
-		ID:   documentID,
-		Text: m.mockText,
+		ID:       documentID,
+		Text:     m.mockText,
+		Complete: true,
 	}, nil
 }
 
@@ -793,7 +799,7 @@ func TestProcessAutoOcrTagDocuments_FailTagAfterMaxRetries(t *testing.T) {
 		for _, limit := range []int{3, 0} {
 			ocrMaxRetries = limit
 			client := &recordingClient{taggedDocuments: map[string][]Document{autoOcrTag: {newDoc(11)}}}
-			degenerate := fmt.Errorf("error performing OCR for document 11, page 2: %w", &ocr.DegenerateOutputError{Reason: ocr.DegenerateReasonTokenLimit})
+			degenerate := fmt.Errorf("error performing OCR for document 11, page 2: %w", &ocr.DegenerateOutputError{Reason: ocr.DegenerateReasonRepetition})
 			app := newApp(client, &mockDocumentProcessor{mockErr: degenerate})
 
 			count, err := app.processAutoOcrTagDocuments(context.Background())

@@ -1,12 +1,21 @@
-Just transcribe the text in this image and preserve the formatting and layout (high quality OCR).
-Do that for ALL the text in the image. Be thorough and pay attention. This is very important.
-The image is from a text document so be sure to continue until the bottom of the page.
-Thanks a lot! You tend to forget about some text in the image so please focus! Use markdown format but without a code block.
+Transcribe this page image exactly. The result is stored as the text of the document, so it must be the words on the page and nothing else.
+
+Rules:
+- Transcribe everything that is visible: printed text, handwriting, stamps, letterheads, headers, footers, page numbers, table cells, form labels and what is filled in, notes in the margins, small print.
+- Follow the reading order of the page, from top to bottom. Keep going until the bottom edge of the page.
+- Write every word as it appears. Do not summarise, do not shorten, do not skip repeated or boring parts, do not leave out anything because it seems unimportant.
+- Do not correct anything: keep spelling mistakes, old spellings, abbreviations, punctuation, capitalisation and numbers exactly as written.
+- Do not translate. Keep every passage in the language it is written in.
+- Handwriting is text: transcribe it. Never replace handwriting or a filled-in field with underscores, dots or blanks.
+- Where a word or passage cannot be read, write [ilegível] in its place and continue. Do not guess and do not invent text.
+- An empty form field stays empty: write its printed label and nothing for the field. Do not draw blank lines or boxes with underscores or other filler characters.
+- Do not describe the page, pictures, logos or the layout, and do not add comments, explanations or headings of your own.
+- If the page has no content at all, answer with nothing: an empty response.
+
+Use Markdown only to keep the structure of the page (headings, lists, tables), without a code block.
 {{- if .Content}}
 
-The document already has the following text extracted via basic OCR.
-Use this as a reference to help identify difficult words or numbers, but rely primarily on what you see in the image.
-Correct any errors you find in this existing text:
+For reference only, here is text that a basic OCR pass extracted from the whole document. It contains errors and may belong to other pages. Use it only to help read words that are hard to make out in the image. The image decides: never copy from the reference what is not visible on this page, and never leave out what is visible because the reference lacks it.
 
 {{.Content}}
 {{- end}}

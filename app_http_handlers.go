@@ -494,43 +494,22 @@ func (app *App) submitOCRJobHandler(c *gin.Context) {
 		log.Warnf("Could not fetch document %d before OCR run: %v", documentID, err)
 	}
 
-	// Create a new job
-	jobID := generateJobID()
-	job := &Job{
-		ID:         jobID,
-		DocumentID: documentID,
-		Status:     "pending",
-		CreatedAt:  time.Now(),
-		UpdatedAt:  time.Now(),
-		Options:    options,
+	// Queue the run. A document that already has a job waiting or running
+	// gets that job back instead of a second one, and a full queue is
+	// answered at once instead of holding the request open.
+	jobID, duplicate, err := app.submitOCRJob(documentID, documentTitle, options)
+	if errors.Is(err, errOCRQueueFull) {
+		c.Header("Retry-After", "30")
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "The OCR job queue is full. Try again when some of the waiting runs have finished."})
+		return
 	}
-
-	run := &OCRRun{
-		JobID:            jobID,
-		DocumentID:       documentID,
-		DocumentTitle:    documentTitle,
-		Trigger:          "manual",
-		LimitPages:       options.LimitPages,
-		ProcessMode:      options.ProcessMode,
-		UploadPDF:        options.UploadPDF,
-		UploadMode:       options.UploadMode,
-		ReplaceOriginal:  options.ReplaceOriginal,
-		CopyMetadata:     options.CopyMetadata,
-		PromptOverridden: options.PromptOverride != "",
-		PromptOverride:   options.PromptOverride,
-		Provider:         app.getOCRProviderLabel(),
-		PDFAction:        "none",
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to queue the OCR job"})
+		return
 	}
-	if err := CreateOCRRun(app.Database, run); err != nil {
-		log.Warnf("Failed to persist OCR run for job %s: %v", jobID, err)
-	}
-
-	// Add job to store and queue
-	jobStore.addJob(job)
-	jobQueue <- job
 
 	// Return the job ID to the client
-	c.JSON(http.StatusAccepted, gin.H{"job_id": jobID})
+	c.JSON(http.StatusAccepted, gin.H{"job_id": jobID, "already_queued": duplicate})
 }
 
 // listOCRRunsHandler returns persisted OCR runs (the Activity log), newest
@@ -794,14 +773,10 @@ func (app *App) getAllJobsHandler(c *gin.Context) {
 // POST /api/ocr/jobs/:job_id/stop
 func (app *App) stopOCRJobHandler(c *gin.Context) {
 	jobID := c.Param("job_id")
-	jobCancellersMu.Lock()
-	cancel, exists := jobCancellers[jobID]
-	jobCancellersMu.Unlock()
-	if !exists {
-		c.JSON(http.StatusNotFound, gin.H{"error": "No running job with this ID"})
+	if !app.cancelOCRJob(jobID) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "No waiting or running job with this ID"})
 		return
 	}
-	cancel()
 	c.Status(http.StatusNoContent)
 }
 
@@ -904,19 +879,6 @@ func (app *App) reOCRPageHandler(c *gin.Context) {
 		return
 	}
 
-	// Download all images for the document, but only process the requested page
-	imagePaths, _, err := app.Client.DownloadDocumentAsImages(c.Request.Context(), parsedID, limitOcrPages)
-	if err != nil || pageIdx < 0 || pageIdx >= len(imagePaths) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid page index or failed to download images"})
-		return
-	}
-	// #nosec G304 -- imagePaths are produced by the app-controlled document image cache.
-	imageContent, err := os.ReadFile(imagePaths[pageIdx])
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to read image file"})
-		return
-	}
-
 	cancelKey := fmt.Sprintf("%d-%d", parsedID, pageIdx)
 	reOcrCtx, cancelReOcr := context.WithCancel(c.Request.Context())
 	defer cancelReOcr()
@@ -934,10 +896,13 @@ func (app *App) reOCRPageHandler(c *gin.Context) {
 		reOcrCancellersMu.Unlock()
 	}()
 
-	result, err := app.getOCRProvider().ProcessImage(reOcrCtx, imageContent, pageIdx+1)
-	// A reviewer asked for this page and sees the result before anything is
-	// applied, so degenerate output is shown (flagged) instead of withheld.
-	result, err = degenerateResultForReview(result, err, fmt.Sprintf("Re-OCR for doc %d page %d", parsedID, pageIdx))
+	// Renders only this page, asks the provider and stores the result under
+	// the run named by job_id (or the document's latest run).
+	result, err := app.reOCRPage(reOcrCtx, parsedID, pageIdx, c.Query("job_id"))
+	if errors.Is(err, errReOCRPageUnavailable) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid page index or failed to download images"})
+		return
+	}
 
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
@@ -953,23 +918,6 @@ func (app *App) reOCRPageHandler(c *gin.Context) {
 		log.Errorf("Re-OCR for doc %d page %d returned nil result.", parsedID, pageIdx)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Re-OCR returned no result"})
 		return
-	}
-
-	var genInfoJSON string
-	if result.GenerationInfo != nil {
-		if b, err := json.Marshal(result.GenerationInfo); err == nil {
-			genInfoJSON = string(b)
-		}
-	}
-	// Attribute the corrected page to a run: an explicit job_id wins,
-	// otherwise the latest run of the document.
-	jobID := c.Query("job_id")
-	if jobID == "" {
-		jobID = LatestOCRRunJobID(app.Database, parsedID)
-	}
-	saveErr := SaveSingleOcrPageResult(app.Database, parsedID, jobID, pageIdx, result.Text, result.OcrLimitHit, genInfoJSON)
-	if saveErr != nil {
-		log.Errorf("Failed to save re-OCR result for doc %d page %d: %v", parsedID, pageIdx, saveErr)
 	}
 
 	c.JSON(http.StatusOK, gin.H{

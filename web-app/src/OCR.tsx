@@ -11,6 +11,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { Document } from "./DocumentProcessor";
 import ActivityTab from "./components/ocr/ActivityTab";
+import CoverageTab from "./components/ocr/CoverageTab";
 import DocumentPicker from "./components/ocr/DocumentPicker";
 import RunOptionsPanel from "./components/ocr/RunOptionsPanel";
 import RunResults from "./components/ocr/RunResults";
@@ -47,8 +48,9 @@ const POLL_INTERVAL_MS = 1500;
  */
 const OCR: React.FC = () => {
   const [searchParams] = useSearchParams();
-  const tab: "playground" | "activity" =
-    searchParams.get("tab") === "activity" ? "activity" : "playground";
+  const tabParam = searchParams.get("tab");
+  const tab: "playground" | "activity" | "coverage" =
+    tabParam === "activity" || tabParam === "coverage" ? tabParam : "playground";
   const [config, setConfig] = useState<OCRConfig | null>(null);
   const [configError, setConfigError] = useState<string | null>(null);
   const [selectedDoc, setSelectedDoc] = useState<Document | null>(null);
@@ -201,6 +203,7 @@ const OCR: React.FC = () => {
   const tabs = [
     { key: "playground" as const, label: "Playground", to: "/ocr" },
     { key: "activity" as const, label: "Activity", to: "/ocr?tab=activity" },
+    { key: "coverage" as const, label: "Coverage", to: "/ocr?tab=coverage" },
   ];
 
   return (
@@ -266,6 +269,12 @@ VISION_LLM_MODEL=minicpm-v`}
       {config && config.enabled && tab === "activity" && (
         <div className="mt-6">
           <ActivityTab config={config} />
+        </div>
+      )}
+
+      {config && config.enabled && tab === "coverage" && (
+        <div className="mt-6">
+          <CoverageTab onToast={(message) => setToast({ kind: "success", message })} />
         </div>
       )}
 

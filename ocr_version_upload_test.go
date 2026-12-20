@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"paperless-gpt/internal/llmerrors"
 	"paperless-gpt/ocr"
 
 	"github.com/gardar/ocrchestra/pkg/hocr"
@@ -359,4 +360,69 @@ func TestOCRHandlersRejectReplaceInVersionMode(t *testing.T) {
 	w = send(http.MethodPut, "/api/ocr/defaults", `{"replace_original": true}`)
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 	assert.Contains(t, w.Body.String(), "PDF_UPLOAD_MODE=version")
+}
+
+// The searchable PDF is uploaded with the OCR-complete tag (or replaces the
+// original). It is only built from a run that covers every page: a run cut
+// by the page limit, or one with a failed page, uploads nothing.
+func TestProcessDocumentOCRUploadsNoPDFForAnIncompleteRun(t *testing.T) {
+	prevSkip := ocrSkipFailedPages
+	t.Cleanup(func() { ocrSkipFailedPages = prevSkip })
+
+	for _, tc := range []struct {
+		name       string
+		limitPages int
+		failPage   int
+		wantReason string
+	}{
+		{name: "page limit", limitPages: 4, wantReason: "limited to 4 of 5 pages"},
+		{name: "failed page that is skipped", failPage: 3, wantReason: "4 of 5 pages transcribed; page 3 failed"},
+	} {
+		for _, processMode := range []string{"image", "pdf"} {
+			t.Run(tc.name+"/"+processMode, func(t *testing.T) {
+				env := newTestEnv(t)
+				defer env.teardown()
+				require.NoError(t, env.db.AutoMigrate(&OCRPageResult{}))
+				original, err := os.ReadFile("tests/pdf/five-pager.pdf")
+				require.NoError(t, err)
+				const documentID = 2045
+				env.setMockResponse(fmt.Sprintf("/api/documents/%d/download/", documentID), func(w http.ResponseWriter, _ *http.Request) {
+					_, _ = w.Write(original)
+				})
+				env.client.CacheFolder = t.TempDir()
+				for _, path := range []string{fmt.Sprintf("/api/documents/%d/update_version/", documentID), "/api/documents/post_document/"} {
+					env.setMockResponse(path, func(http.ResponseWriter, *http.Request) {
+						t.Error("an incomplete run must not upload a searchable PDF")
+					})
+				}
+
+				ocrSkipFailedPages = tc.failPage > 0
+				provider := &failingHOCRProvider{failPage: tc.failPage}
+				app := &App{Client: env.client, Database: env.db, ocrProvider: provider, ocrProcessMode: processMode}
+				options := OCROptions{UploadPDF: true, UploadMode: PDFUploadModeVersion, ProcessMode: processMode, PromptOverride: "OCR", LimitPages: tc.limitPages}
+
+				doc, err := app.ProcessDocumentOCR(context.Background(), documentID, options, "")
+
+				require.NoError(t, err)
+				assert.False(t, doc.Complete)
+				assert.Equal(t, tc.wantReason, doc.IncompleteReason)
+				assert.Equal(t, "skipped", doc.PDFAction)
+				assert.Contains(t, doc.PDFDetail, tc.wantReason)
+				assert.Empty(t, doc.PDFData)
+			})
+		}
+	}
+}
+
+// failingHOCRProvider is hocrStubProvider with one page that is refused.
+type failingHOCRProvider struct {
+	hocrStubProvider
+	failPage int
+}
+
+func (p *failingHOCRProvider) ProcessImage(ctx context.Context, image []byte, pageNumber int) (*ocr.OCRResult, error) {
+	if pageNumber == p.failPage {
+		return nil, fmt.Errorf("stop_reason=refusal: %w", llmerrors.ErrRefused)
+	}
+	return p.hocrStubProvider.ProcessImage(ctx, image, pageNumber)
 }
