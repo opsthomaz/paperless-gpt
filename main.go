@@ -152,9 +152,13 @@ func refreshCustomFieldsCache(ctx context.Context, client ClientInterface) {
 type App struct {
 	Client             ClientInterface
 	Database           *gorm.DB
-	LLM                llms.Model
+	LLM                llms.Model // classification LLM; read via getLLM() (hot-swappable)
 	VisionLLM          llms.Model
-	ocrProvider        ocr.Provider           // OCR provider interface
+	ocrProvider        ocr.Provider           // OCR provider interface; read via getOCRProvider() (hot-swappable)
+	llmMu              sync.RWMutex           // guards LLM, ocrProvider, ocrProviderLabel, llmSettings, llmActive
+	llmSettings        LLMSettings            // persisted mode/model selection (see llm_runtime.go)
+	llmActive          resolvedLLM            // what LLM/ocrProvider were built from
+	ocrConfigBase      ocr.Config             // startup OCR config; vision provider/model overridden per mode
 	ocrProcessMode     string                 // OCR processing mode: "image" (default), "pdf" or "whole_pdf"
 	docProcessor       DocumentProcessor      // Optional: Can be used for mocking
 	localHOCRPath      string                 // Path for saving hOCR files locally
@@ -169,7 +173,7 @@ type App struct {
 	pdfOCRTagging      bool                   // Whether to add the OCR complete tag to processed PDFs
 	pdfSkipExistingOCR bool                   // Whether to skip processing PDFs that already have OCR detected
 	autoTagComplete    string                 // Tag to add to documents after auto-processing is complete
-	ocrProviderLabel   string                 // Human-readable provider description for run records ("llm (ollama/minicpm-v)")
+	ocrProviderLabel   string                 // Human-readable provider description for run records ("llm (ollama/minicpm-v)"); read via getOCRProviderLabel()
 	ocrFailures        documentFailureTracker // Per-document OCR failure counts for the auto-OCR poll
 	suggestionFailures documentFailureTracker // Per-document suggestion failure counts for the auto-tag poll
 	WorkflowRouter     WorkflowRouter         // Maps documents to workflows; nil uses one trigger tag per workflow
@@ -292,13 +296,11 @@ func main() {
 		log.Fatalf("Failed to load templates: %v", err)
 	}
 
-	// Initialize LLM
-	llm, err := createLLM()
-	if err != nil {
-		log.Fatalf("Failed to create LLM client: %v", err)
-	}
-
-	// Initialize Vision LLM
+	// Validate the vision LLM environment configuration early (fail-fast). The
+	// classification LLM and the LLM-based OCR provider actually used at runtime
+	// are built by initLLMRuntime below from the persisted mode/model selection
+	// (config/llm-settings.json), which may override the environment's provider
+	// and model.
 	visionLlm, err := createVisionLLM()
 	if err != nil {
 		log.Fatalf("Failed to create Vision LLM client: %v", err)
@@ -443,10 +445,10 @@ func main() {
 		}
 	}
 
-	// If provider is LLM, but no VISION_LLM_PROVIDER is set, don't initialize OCR provider
-	if providerType == "llm" && visionLlmProvider == "" {
-		log.Warn("OCR provider is set to LLM, but no VISION_LLM_PROVIDER is set. Disabling OCR.")
-	} else {
+	// Non-LLM OCR providers (Azure, Google Document AI, Docling, ...) are fixed for
+	// the process lifetime. The "llm" provider is built by initLLMRuntime below so
+	// its vision provider and model can be switched at runtime from the UI.
+	if providerType != "llm" {
 		ocrProvider, err = ocr.NewProvider(ocrConfig)
 		if err != nil {
 			log.Fatalf("Failed to initialize OCR provider: %v", err)
@@ -464,9 +466,9 @@ func main() {
 	app := &App{
 		Client:             client,
 		Database:           database,
-		LLM:                llm,
 		VisionLLM:          visionLlm,
 		ocrProvider:        ocrProvider,
+		ocrConfigBase:      ocrConfig,
 		ocrProcessMode:     ocrProcessMode,
 		docProcessor:       nil, // App itself implements DocumentProcessor
 		localHOCRPath:      localHOCRPath,
@@ -483,6 +485,11 @@ func main() {
 		autoTagComplete:    autoTagComplete,
 		ocrProviderLabel:   ocrProviderLabel(),
 	}
+
+	// Build the classification LLM and (LLM-based) OCR provider from the persisted
+	// mode/model selection, falling back to the environment defaults.
+	warnAboutOllamaOnlyLLMSettings()
+	app.initLLMRuntime()
 
 	rawAutoTagMaxRetries := os.Getenv("AUTO_TAG_MAX_RETRIES")
 	if rawAutoTagMaxRetries == "" {
@@ -571,6 +578,9 @@ func main() {
 		api.POST("/prompts", updatePromptsHandler)
 		api.GET("/settings", app.getSettingsHandler)
 		api.POST("/settings", app.updateSettingsHandler)
+		api.GET("/llm-settings", app.getLLMSettingsHandler)
+		api.PUT("/llm-settings", app.updateLLMSettingsHandler)
+		api.POST("/llm-settings/test", app.testLLMSettingsHandler)
 
 		// OCR endpoints
 		api.POST("/documents/:id/ocr", app.submitOCRJobHandler)
@@ -821,23 +831,30 @@ func initLogger() {
 }
 
 func (app *App) isOcrEnabled() bool {
-	return app.ocrProvider != nil
+	return app.getOCRProvider() != nil
 }
 
-// ocrProviderLabel composes a human-readable description of the configured
-// OCR provider for run records and the config endpoint.
+// ocrProviderLabel composes a human-readable description of the OCR provider
+// configured in the environment, for run records and the config endpoint.
 func ocrProviderLabel() string {
+	return ocrProviderLabelFor(visionLlmProvider, visionLlmModel)
+}
+
+// ocrProviderLabelFor composes the description for an explicit vision
+// provider/model pair. They only matter for the "llm" OCR provider; they
+// follow the runtime mode switch (see llm_runtime.go).
+func ocrProviderLabelFor(visionProvider, visionModel string) string {
 	provider := os.Getenv("OCR_PROVIDER")
 	if provider == "" {
 		provider = "llm"
 	}
 	switch provider {
 	case "llm":
-		if visionLlmProvider != "" {
-			if visionLlmModel != "" {
-				return fmt.Sprintf("llm (%s/%s)", visionLlmProvider, visionLlmModel)
+		if visionProvider != "" {
+			if visionModel != "" {
+				return fmt.Sprintf("llm (%s/%s)", visionProvider, visionModel)
 			}
-			return fmt.Sprintf("llm (%s)", visionLlmProvider)
+			return fmt.Sprintf("llm (%s)", visionProvider)
 		}
 		return "llm"
 	case "mistral_ocr":

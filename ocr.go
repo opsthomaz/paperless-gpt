@@ -23,7 +23,7 @@ const ocrPageResultSaveTimeout = 5 * time.Second
 // per-run prompt (only the LLM provider does). Used to reject overrides that
 // would otherwise be silently ignored.
 func (app *App) ocrSupportsPromptOverride() bool {
-	_, ok := app.ocrProvider.(*ocr.LLMProvider)
+	_, ok := app.getOCRProvider().(*ocr.LLMProvider)
 	return ok
 }
 
@@ -85,26 +85,14 @@ func shouldFallbackWholePDF(err error) bool {
 		strings.Contains(message, "exceeds the limit")
 }
 
-// ProcessDocumentOCR processes a document through OCR and returns the combined text, hOCR and PDF
-func (app *App) ProcessDocumentOCR(ctx context.Context, documentID int, options OCROptions, jobID string) (*ProcessedDocument, error) {
-	// Validate options for safety
-	if !options.UploadPDF && options.ReplaceOriginal {
-		return nil, fmt.Errorf("invalid OCROptions: cannot set ReplaceOriginal=true when UploadPDF=false")
-	}
-	if options.UploadMode == PDFUploadModeVersion && options.ReplaceOriginal {
-		return nil, fmt.Errorf("invalid OCROptions: cannot set ReplaceOriginal=true when UploadMode=%s", PDFUploadModeVersion)
-	}
-
-	docLogger := documentLogger(documentID)
-	if jobID != "" {
-		docLogger = docLogger.WithField("job_id", jobID)
-	}
-	docLogger.Info("Starting OCR processing")
+// ocrProviderForRun returns the OCR provider for one run, with the OCR prompt
+// rendered for the document. It is nil when OCR is not enabled.
+func (app *App) ocrProviderForRun(options OCROptions, docLogger *logrus.Entry) (ocr.Provider, error) {
+	provider := app.getOCRProvider()
 
 	// Render OCR prompt per-document with existing content (same pattern as title/tag/etc. prompts).
 	// A run-scoped Prompt Override takes precedence over the saved template.
 	// Use a call-scoped provider clone to avoid mutating the shared singleton.
-	provider := app.ocrProvider
 	var ocrPrompt string
 	var err error
 	if options.PromptOverride != "" {
@@ -124,6 +112,29 @@ func (app *App) ProcessDocumentOCR(ctx context.Context, documentID int, options 
 		if llmProv, ok := provider.(*ocr.LLMProvider); ok {
 			provider = llmProv.WithPrompt(ocrPrompt)
 		}
+	}
+	return provider, nil
+}
+
+// ProcessDocumentOCR processes a document through OCR and returns the combined text, hOCR and PDF
+func (app *App) ProcessDocumentOCR(ctx context.Context, documentID int, options OCROptions, jobID string) (*ProcessedDocument, error) {
+	// Validate options for safety
+	if !options.UploadPDF && options.ReplaceOriginal {
+		return nil, fmt.Errorf("invalid OCROptions: cannot set ReplaceOriginal=true when UploadPDF=false")
+	}
+	if options.UploadMode == PDFUploadModeVersion && options.ReplaceOriginal {
+		return nil, fmt.Errorf("invalid OCROptions: cannot set ReplaceOriginal=true when UploadMode=%s", PDFUploadModeVersion)
+	}
+
+	docLogger := documentLogger(documentID)
+	if jobID != "" {
+		docLogger = docLogger.WithField("job_id", jobID)
+	}
+	docLogger.Info("Starting OCR processing")
+
+	provider, err := app.ocrProviderForRun(options, docLogger)
+	if err != nil {
+		return nil, err
 	}
 
 	// Determine the actual process mode to use
@@ -181,6 +192,12 @@ func (app *App) ProcessDocumentOCR(ctx context.Context, documentID int, options 
 			}
 		}
 	}
+	if provider == nil {
+		// The OCR provider follows the AI provider mode, which can be switched
+		// while a job is queued; a mode without a vision provider has none.
+		return nil, fmt.Errorf("OCR is not enabled: no OCR provider is configured")
+	}
+
 	// Check if we have an hOCR-capable provider
 	var hocrCapable HOCRCapable
 	var hasHOCR bool

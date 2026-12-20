@@ -80,7 +80,7 @@ func (app *App) getSuggestedCorrespondent(ctx context.Context, content string, s
 	prompt := promptBuffer.String()
 	log.Debugf("Correspondent suggestion prompt: %s", prompt)
 
-	completion, err := app.LLM.GenerateContent(ctx, []llms.MessageContent{
+	completion, err := app.getLLM().GenerateContent(ctx, []llms.MessageContent{
 		{
 			Parts: []llms.ContentPart{
 				llms.TextContent{
@@ -156,7 +156,7 @@ func (app *App) getSuggestedTags(
 	prompt := promptBuffer.String()
 	logger.Debugf("Tag suggestion prompt: %s", prompt)
 
-	completion, err := app.LLM.GenerateContent(ctx, []llms.MessageContent{
+	completion, err := app.getLLM().GenerateContent(ctx, []llms.MessageContent{
 		{
 			Parts: []llms.ContentPart{
 				llms.TextContent{
@@ -276,7 +276,7 @@ func (app *App) getSuggestedDocumentType(
 	prompt := promptBuffer.String()
 	logger.Debugf("Document type suggestion prompt: %s", prompt)
 
-	completion, err := app.LLM.GenerateContent(ctx, []llms.MessageContent{
+	completion, err := app.getLLM().GenerateContent(ctx, []llms.MessageContent{
 		{
 			Parts: []llms.ContentPart{
 				llms.TextContent{
@@ -366,7 +366,7 @@ func (app *App) getSuggestedTitle(ctx context.Context, documentID int, content s
 	prompt := promptBuffer.String()
 	logger.Debugf("Title suggestion prompt: %s", prompt)
 
-	completion, err := app.LLM.GenerateContent(ctx, []llms.MessageContent{
+	completion, err := app.getLLM().GenerateContent(ctx, []llms.MessageContent{
 		{
 			Parts: []llms.ContentPart{
 				llms.TextContent{
@@ -429,7 +429,7 @@ func (app *App) getSuggestedCreatedDate(ctx context.Context, content string, tit
 	prompt := promptBuffer.String()
 	logger.Debugf("CreatedDate suggestion prompt: %s", prompt)
 
-	completion, err := app.LLM.GenerateContent(ctx, []llms.MessageContent{
+	completion, err := app.getLLM().GenerateContent(ctx, []llms.MessageContent{
 		{
 			Parts: []llms.ContentPart{
 				llms.TextContent{
@@ -572,7 +572,7 @@ func (app *App) getSuggestedCustomFields(ctx context.Context, doc Document, sele
 	prompt := promptBuffer.String()
 	logger.Debugf("Custom field suggestion prompt: %s", prompt)
 
-	completion, err := app.LLM.GenerateContent(ctx, []llms.MessageContent{
+	completion, err := app.getLLM().GenerateContent(ctx, []llms.MessageContent{
 		{
 			Role: llms.ChatMessageTypeHuman,
 			Parts: []llms.ContentPart{
@@ -672,7 +672,7 @@ func (app *App) getSuggestedSummary(ctx context.Context, content string, title s
 
 	prompt := promptBuffer.String()
 	logger.Debugf("Summary suggestion prompt: %s", prompt)
-	completion, err := app.LLM.GenerateContent(ctx, []llms.MessageContent{{
+	completion, err := app.getLLM().GenerateContent(ctx, []llms.MessageContent{{
 		Role: llms.ChatMessageTypeHuman,
 		Parts: []llms.ContentPart{
 			llms.TextContent{Text: prompt},

@@ -422,10 +422,11 @@ type submitOCRJobRequest struct {
 // ocrSupportsHOCR reports whether the configured provider can produce hOCR
 // (the prerequisite for searchable PDFs).
 func (app *App) ocrSupportsHOCR() bool {
-	if app.ocrProvider == nil {
+	provider := app.getOCRProvider()
+	if provider == nil {
 		return false
 	}
-	capable, ok := app.ocrProvider.(HOCRCapable)
+	capable, ok := provider.(HOCRCapable)
 	return ok && capable.IsHOCREnabled()
 }
 
@@ -528,7 +529,7 @@ func (app *App) submitOCRJobHandler(c *gin.Context) {
 		CopyMetadata:     options.CopyMetadata,
 		PromptOverridden: options.PromptOverride != "",
 		PromptOverride:   options.PromptOverride,
-		Provider:         app.ocrProviderLabel,
+		Provider:         app.getOCRProviderLabel(),
 		PDFAction:        "none",
 	}
 	if err := CreateOCRRun(app.Database, run); err != nil {
@@ -577,7 +578,7 @@ func (app *App) getOCRConfigHandler(c *gin.Context) {
 
 	response := gin.H{
 		"enabled":      enabled,
-		"provider":     app.ocrProviderLabel,
+		"provider":     app.getOCRProviderLabel(),
 		"hocr_capable": app.ocrSupportsHOCR(),
 		"defaults": gin.H{
 			"limit_pages":      defaults.LimitPages,
@@ -944,7 +945,7 @@ func (app *App) reOCRPageHandler(c *gin.Context) {
 		reOcrCancellersMu.Unlock()
 	}()
 
-	result, err := app.ocrProvider.ProcessImage(reOcrCtx, imageContent, pageIdx+1)
+	result, err := app.getOCRProvider().ProcessImage(reOcrCtx, imageContent, pageIdx+1)
 	// A reviewer asked for this page and sees the result before anything is
 	// applied, so degenerate output is shown (flagged) instead of withheld.
 	result, err = degenerateResultForReview(result, err, fmt.Sprintf("Re-OCR for doc %d page %d", parsedID, pageIdx))
@@ -1273,7 +1274,7 @@ func (app *App) analyzeDocumentsHandler(c *gin.Context) {
 	finalPrompt := promptBuffer.String()
 
 	// Call LLM with the custom prompt and document contexts
-	llmResponse, err := llms.GenerateFromSinglePrompt(ctx, app.LLM, finalPrompt)
+	llmResponse, err := llms.GenerateFromSinglePrompt(ctx, app.getLLM(), finalPrompt)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Error calling LLM"})
 		log.Errorf("Error calling LLM: %v", err)

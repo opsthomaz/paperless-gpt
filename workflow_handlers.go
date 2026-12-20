@@ -183,7 +183,7 @@ func (app *App) workflowDefaultsHandler(c *gin.Context) {
 		"auto_tag_complete":             app.autoTagComplete,
 		"storage_dir":                   workflows.dir,
 		"ocr_enabled":                   app.isOcrEnabled(),
-		"ocr_prompt_override_supported": app.ocrProvider != nil && app.ocrSupportsPromptOverride(),
+		"ocr_prompt_override_supported": app.isOcrEnabled() && app.ocrSupportsPromptOverride(),
 		"generate": gin.H{
 			"generate_titles":         base.GenerateTitles,
 			"generate_tags":           base.GenerateTags,

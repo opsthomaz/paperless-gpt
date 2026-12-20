@@ -509,7 +509,7 @@ func (app *App) runWorkflowDocumentOCR(ctx context.Context, document Document, w
 		ReplaceOriginal: options.ReplaceOriginal,
 		CopyMetadata:    options.CopyMetadata,
 		PromptOverride:  options.PromptOverride,
-		Provider:        app.ocrProviderLabel,
+		Provider:        app.getOCRProviderLabel(),
 		PDFAction:       "none",
 	}); err != nil {
 		docLogger.Warnf("Failed to persist workflow OCR run: %v", err)
@@ -678,7 +678,7 @@ func (app *App) processAutoOcrTagDocuments(ctx context.Context) (int, error) {
 			UploadMode:      options.UploadMode,
 			ReplaceOriginal: options.ReplaceOriginal,
 			CopyMetadata:    options.CopyMetadata,
-			Provider:        app.ocrProviderLabel,
+			Provider:        app.getOCRProviderLabel(),
 			PDFAction:       "none",
 		}); err != nil {
 			docLogger.Warnf("Failed to persist auto OCR run: %v", err)

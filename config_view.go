@@ -136,8 +136,29 @@ func buildConfigEntries() []ConfigEntry {
 // every known setting with its effective value, source, and meaning. Secret
 // values are never emitted — only whether they are set.
 func (app *App) getConfigHandler(c *gin.Context) {
+	entries := buildConfigEntries()
+	// The AI provider selection saved on the Settings page shadows the
+	// provider and model from the environment; show what is in effect.
+	applySavedConfigOverrides(entries, app.llmConfigOverrides(), "/settings")
 	c.JSON(http.StatusOK, gin.H{
 		"categories": envCategoryOrder,
-		"entries":    buildConfigEntries(),
+		"entries":    entries,
 	})
+}
+
+// applySavedConfigOverrides marks the entries named in overrides as shadowed
+// by a setting saved in the app, with the value in effect and the route where
+// it can be changed.
+func applySavedConfigOverrides(entries []ConfigEntry, overrides map[string]string, editableAt string) {
+	for i := range entries {
+		value, ok := overrides[entries[i].Name]
+		if !ok {
+			continue
+		}
+		entries[i].Source = "saved"
+		entries[i].EditableAt = editableAt
+		if !entries[i].Secret {
+			entries[i].Value = value
+		}
+	}
 }
