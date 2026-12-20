@@ -12,6 +12,7 @@ import (
 	"image/draw"
 	"math"
 	"os"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -54,8 +55,14 @@ func getPool() (pdfium.Pool, error) {
 // initialization, so an early Open simply waits for it to finish.
 func Warm() error {
 	_, err := getPool()
+	// Compiling the module leaves a few hundred megabytes of garbage behind.
+	// Return it to the operating system now instead of whenever the runtime
+	// gets around to it: on a small server that memory is needed elsewhere.
+	warmOnce.Do(debug.FreeOSMemory)
 	return err
 }
+
+var warmOnce sync.Once
 
 // Document is an open PDF. It is not safe for concurrent use.
 type Document struct {

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"image"
 	"os"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -108,6 +109,14 @@ type ocrPageSourceOpener interface {
 	OpenOCRPageSource(ctx context.Context, documentID int) (ocrPageSource, error)
 }
 
+// pdfReopenAfterBytes is how much page data the renderer may have read from
+// a PDF before the document is closed and opened again. PDFium keeps what it
+// has read (for a scan: the compressed image of every page rendered so far)
+// until the document is closed, and its memory never shrinks while it is
+// open. Reopening drops all of it, so a scan of several hundred megabytes is
+// rendered with the memory of a few pages.
+var pdfReopenAfterBytes int64 = 24 << 20
+
 // pdfPageSource renders the pages of a PDF file with PDFium.
 type pdfPageSource struct {
 	mu       sync.Mutex // a PDFium document is not safe for concurrent use
@@ -115,6 +124,11 @@ type pdfPageSource struct {
 	path     string
 	checksum string
 	pages    int
+	// bytesPerPage is the file size divided by the page count: an estimate of
+	// what rendering one page makes PDFium read and keep.
+	bytesPerPage int64
+	// readSinceOpen estimates the page data read since the document was opened.
+	readSinceOpen int64
 }
 
 func newPDFPageSource(ctx context.Context, path, checksum string) (*pdfPageSource, error) {
@@ -122,7 +136,36 @@ func newPDFPageSource(ctx context.Context, path, checksum string) (*pdfPageSourc
 	if err != nil {
 		return nil, err
 	}
-	return &pdfPageSource{doc: doc, path: path, checksum: checksum, pages: doc.NumPages()}, nil
+	source := &pdfPageSource{doc: doc, path: path, checksum: checksum, pages: doc.NumPages()}
+	if info, err := os.Stat(path); err == nil && source.pages > 0 {
+		source.bytesPerPage = info.Size() / int64(source.pages)
+	}
+	return source, nil
+}
+
+// reopenIfGrown closes and reopens the document once the renderer has read
+// more than pdfReopenAfterBytes from it. The caller holds mu.
+func (s *pdfPageSource) reopenIfGrown(ctx context.Context) error {
+	if s.readSinceOpen < pdfReopenAfterBytes {
+		return nil
+	}
+	if err := s.doc.Close(); err != nil {
+		log.WithError(err).Debug("Closing the PDF before reopening it failed")
+	}
+	s.doc = nil
+	// Hand the renderer's memory back before the next instance grows its own.
+	debug.FreeOSMemory()
+	doc, err := pdfrender.OpenFile(ctx, s.path)
+	if err != nil {
+		return fmt.Errorf("reopening the PDF: %w", err)
+	}
+	if doc.NumPages() != s.pages {
+		_ = doc.Close()
+		return fmt.Errorf("reopening the PDF: it has %d pages now, %d before", doc.NumPages(), s.pages)
+	}
+	s.doc = doc
+	s.readSinceOpen = 0
+	return nil
 }
 
 func (s *pdfPageSource) NumPages() int    { return s.pages }
@@ -154,6 +197,10 @@ func (s *pdfPageSource) render(ctx context.Context, index, tiles int) (*image.RG
 	if s.doc == nil {
 		return nil, 0, errors.New("the document is closed")
 	}
+	if err := s.reopenIfGrown(ctx); err != nil {
+		return nil, 0, err
+	}
+	s.readSinceOpen += s.bytesPerPage
 	wPts, hPts, err := s.doc.PageSize(index)
 	if err != nil {
 		return nil, 0, err

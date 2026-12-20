@@ -1072,3 +1072,39 @@ func TestOCRDocument_RealPDFIsCompleteOnlyWithEveryPage(t *testing.T) {
 		})
 	}
 }
+
+// A long scan is rendered with the renderer's memory of a few pages: the PDF
+// is closed and reopened as rendering goes along. That must not change what
+// is rendered.
+func TestPDFPageSource_ReopeningDoesNotChangeThePages(t *testing.T) {
+	pdf, err := os.ReadFile("tests/pdf/five-pager.pdf")
+	require.NoError(t, err)
+
+	render := func(t *testing.T) (hashes []string, reopened bool) {
+		path := t.TempDir() + "/doc.pdf"
+		require.NoError(t, os.WriteFile(path, pdf, 0600))
+		source, err := newPDFPageSource(context.Background(), path, "checksum")
+		require.NoError(t, err)
+		defer source.Close()
+		first := source.doc
+		for index := 0; index < source.NumPages(); index++ {
+			page, err := source.RenderPage(context.Background(), index, 1)
+			require.NoError(t, err)
+			require.Len(t, page.Tiles, 1)
+			sum := sha256.Sum256(page.Tiles[0])
+			hashes = append(hashes, hex.EncodeToString(sum[:]))
+		}
+		return hashes, source.doc != first
+	}
+
+	want, reopened := render(t)
+	require.Len(t, want, 5)
+	assert.False(t, reopened, "a small PDF is never reopened")
+
+	prev := pdfReopenAfterBytes
+	pdfReopenAfterBytes = 1 // reopen before every page after the first
+	t.Cleanup(func() { pdfReopenAfterBytes = prev })
+	got, reopened := render(t)
+	assert.True(t, reopened, "the document was reopened while rendering")
+	assert.Equal(t, want, got, "every page renders the same after a reopen")
+}
