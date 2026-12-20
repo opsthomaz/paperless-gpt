@@ -1,19 +1,14 @@
 // UndoCard.tsx
-import React from 'react';
+import React, { useState } from 'react';
 import { Tooltip } from 'react-tooltip';
 import Button from './ui/Button';
+import { HistoryEntry, truncationNote, undoButtonState } from './historyEntry';
 
-interface ModificationProps {
-  ID: number;
-  DocumentID: number;
-  DateChanged: string;
-  ModField: string;
-  PreviousValue: string;
-  NewValue: string;
-  Undone: boolean;
-  UndoneDate: string | null;
+interface ModificationProps extends HistoryEntry {
   onUndo: (id: number) => void;
   paperlessUrl: string;
+  /** Why the last undo of this entry was refused or failed. */
+  undoError?: string;
 }
 
 const formatDate = (dateString: string | null): string => {
@@ -58,9 +53,38 @@ const UndoCard: React.FC<ModificationProps> = ({
   NewValue,
   Undone,
   UndoneDate,
+  PreviousLength,
+  NewLength,
+  PreviousTruncated,
+  NewTruncated,
+  Undoable,
+  UndoBlockedReason,
   onUndo,
   paperlessUrl,
+  undoError,
 }) => {
+  const undoState = undoButtonState({ Undone, Undoable, UndoBlockedReason });
+  // The list carries only the start of a long value; the whole entry is
+  // fetched when asked for.
+  const [fullValues, setFullValues] = useState<{ previous: string; next: string } | null>(null);
+  const [fullError, setFullError] = useState<string | null>(null);
+  const previousNote = fullValues ? '' : truncationNote(PreviousValue.length, PreviousLength, PreviousTruncated);
+  const newNote = fullValues ? '' : truncationNote(NewValue.length, NewLength, NewTruncated);
+
+  const loadFullValues = async () => {
+    setFullError(null);
+    try {
+      const response = await fetch(`./api/modifications/${ID}`);
+      if (!response.ok) {
+        throw new Error(`Failed to load the full values (HTTP ${response.status})`);
+      }
+      const entry = await response.json();
+      setFullValues({ previous: entry.PreviousValue ?? '', next: entry.NewValue ?? '' });
+    } catch (err) {
+      setFullError(err instanceof Error ? err.message : 'Failed to load the full values');
+    }
+  };
+
   const parseTags = (value: string): string[] | null => {
     if (!value) return [];
     try {
@@ -196,16 +220,42 @@ const UndoCard: React.FC<ModificationProps> = ({
             >
               {NewValue}
             </Tooltip>
+            {(previousNote || newNote) && (
+              <div className="mt-2 text-xs text-gray-500 dark:text-gray-400">
+                {previousNote || newNote}{' '}
+                <button
+                  type="button"
+                  onClick={loadFullValues}
+                  className="text-blue-500 underline hover:text-blue-600 dark:text-blue-400 dark:hover:text-blue-300"
+                >
+                  Show the full text
+                </button>
+                {fullError && <span className="ml-2 text-red-500 dark:text-red-400">{fullError}</span>}
+              </div>
+            )}
+            {fullValues && (
+              <div className="mt-3 grid min-w-0 gap-3 md:grid-cols-2">
+                <div className="min-w-0">
+                  <div className="mb-1 text-xs font-semibold uppercase text-red-500 dark:text-red-400">Previous (full)</div>
+                  <pre className="max-h-96 overflow-auto whitespace-pre-wrap break-words rounded border border-line p-2 text-xs text-gray-700 dark:text-gray-300">{fullValues.previous}</pre>
+                </div>
+                <div className="min-w-0">
+                  <div className="mb-1 text-xs font-semibold uppercase text-green-500 dark:text-green-400">New (full)</div>
+                  <pre className="max-h-96 overflow-auto whitespace-pre-wrap break-words rounded border border-line p-2 text-xs text-gray-700 dark:text-gray-300">{fullValues.next}</pre>
+                </div>
+              </div>
+            )}
           </div>
         </div>
-        <div className="undo-card__action flex min-w-0 items-stretch border-t border-line pt-4 sm:items-center sm:border-l sm:border-t-0 sm:pl-4 sm:pt-0">
+        <div className="undo-card__action flex min-w-0 flex-col items-stretch justify-center gap-2 border-t border-line pt-4 sm:w-44 sm:border-l sm:border-t-0 sm:pl-4 sm:pt-0">
           <Button
             type="button"
             onClick={() => onUndo(ID)}
-            disabled={Undone}
-            variant={Undone ? 'secondary' : 'primary'}
+            disabled={undoState.disabled}
+            variant={undoState.disabled ? 'secondary' : 'primary'}
             className="h-auto min-h-9 w-full break-words py-2 text-center sm:w-40"
-            aria-label={Undone ? `Undone on ${formatDate(UndoneDate)}` : `Undo ${ModField} change for document ${DocumentID}`}
+            title={undoState.reason || undefined}
+            aria-label={Undone ? `Undone on ${formatDate(UndoneDate)}` : undoState.reason ? `Undo not available for the ${ModField} change of document ${DocumentID}. ${undoState.reason}` : `Undo ${ModField} change for document ${DocumentID}`}
           >
             {Undone ? (
               <span className="flex min-w-0 flex-col items-center leading-tight">
@@ -216,6 +266,16 @@ const UndoCard: React.FC<ModificationProps> = ({
               'Undo'
             )}
           </Button>
+          {undoState.reason && (
+            <p className="undo-card__blocked break-words text-xs text-gray-500 dark:text-gray-400 sm:w-40">
+              {undoState.reason}
+            </p>
+          )}
+          {undoError && !Undone && (
+            <p role="alert" className="undo-card__error break-words text-xs text-red-500 dark:text-red-400 sm:w-40">
+              {undoError}
+            </p>
+          )}
         </div>
       </div>
     </article>

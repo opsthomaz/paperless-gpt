@@ -60,6 +60,8 @@ export interface DocumentSuggestion {
   suggested_created_date?: string;
   suggested_custom_fields?: CustomFieldSuggestion[];
   suggested_summary?: string;
+  /** Fields the model gave no usable answer for, as "<field>: <reason>". */
+  failed_fields?: string[];
   /** Set when a workflow with approval made these suggestions. */
   workflow_id?: string;
   workflow_name?: string;

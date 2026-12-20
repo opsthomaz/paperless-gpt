@@ -809,6 +809,7 @@ func (app *App) processAutoOcrTagDocuments(ctx context.Context) (int, error) {
 					documentSuggestion.SuggestedSummary = classifySuggestion.SuggestedSummary
 					documentSuggestion.CustomFieldsWriteMode = classifySuggestion.CustomFieldsWriteMode
 					documentSuggestion.CustomFieldsEnable = classifySuggestion.CustomFieldsEnable
+					documentSuggestion.FailedFields = classifySuggestion.FailedFields
 
 					for _, tag := range classifySuggestion.SuggestedTags {
 						if !containsTagCaseInsensitive(documentSuggestion.SuggestedTags, tag) {
