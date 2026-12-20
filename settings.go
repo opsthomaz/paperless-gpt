@@ -142,10 +142,14 @@ func loadSettings() {
 	// #nosec G304 -- settingsPath is anchored to the application-owned config directory.
 	data, err := os.ReadFile(settingsPath)
 
+	// ENABLE_AUTO_CUSTOM_FIELDS=true switches custom field suggestions on,
+	// whatever the saved setting says.
+	customFieldsFromEnv := parseBoolEnv("ENABLE_AUTO_CUSTOM_FIELDS")
+
 	// Define default settings
 	loadDefaultSettings := func() {
 		settings = Settings{
-			CustomFieldsEnable:      false,
+			CustomFieldsEnable:      customFieldsFromEnv,
 			CustomFieldsSelectedIDs: []int{},
 			CustomFieldsWriteMode:   "append",
 			TagsAutoCreate:          false,
@@ -175,7 +179,23 @@ func loadSettings() {
 		return
 	}
 
+	// A file without the list (or with null) must still answer [] to the web
+	// app, which calls array methods on it.
+	if settings.CustomFieldsSelectedIDs == nil {
+		settings.CustomFieldsSelectedIDs = []int{}
+	}
+
+	if customFieldsFromEnv {
+		settings.CustomFieldsEnable = true
+	}
+
 	log.Info("Successfully loaded settings from settings.json")
+}
+
+// createNewTagsFromEnv reads CREATE_NEW_TAGS and its deprecated alias
+// TAGS_AUTO_CREATE; either one switches the creation of new tags on.
+func createNewTagsFromEnv() bool {
+	return parseBoolEnv("CREATE_NEW_TAGS") || parseBoolEnv("TAGS_AUTO_CREATE")
 }
 
 func tagsAutoCreateEnabled() bool {
