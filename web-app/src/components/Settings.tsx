@@ -4,6 +4,7 @@ import React, { useEffect, useState } from 'react';
 import ConfigurationSection from './ConfigurationSection';
 import PromptsEditor from './PromptsEditor';
 import CustomFieldsEditor from './CustomFieldsEditor';
+import LLMProviderSettings from './LLMProviderSettings';
 import TagSettings from './TagSettings';
 import PersistenceWarning from './PersistenceWarning';
 
@@ -110,6 +111,8 @@ const Settings: React.FC = () => {
       <h1 className="text-xl font-semibold">Settings</h1>
 
       <PersistenceWarning />
+
+      <LLMProviderSettings />
 
       <ConfigurationSection />
 
