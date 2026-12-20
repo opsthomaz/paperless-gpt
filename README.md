@@ -6,6 +6,40 @@
 > answered as time allows. The image is published as `ghcr.io/ivanzud/paperless-gpt:latest` (linux/amd64 only).
 > Badges and links further down come from the upstream project.
 
+## Changes in this version
+
+This version is built on [ivanzud/paperless-gpt](https://github.com/ivanzud/paperless-gpt) and adds:
+
+**Complete transcription**
+
+- A document's text in paperless-ngx is replaced, and it gets the OCR-complete tag, only when every
+  page of the PDF has been transcribed in full. A page that was cut off at the output limit or declined
+  by the model fails instead of being stored.
+- Pages are transcribed a few at a time (`OCR_PAGE_CONCURRENCY`), so long scans fit in a small
+  container, and a document that was interrupted continues from the pages already stored.
+- `GET /api/ocr/coverage` and the Coverage tab on the OCR page compare every document's page count
+  with its stored pages; documents can be queued for transcription again from there, with or without
+  new metadata.
+- An outage of the LLM provider (no credit, invalid key, usage limit, service down) pauses the queue
+  instead of counting against documents; failure counts survive a restart.
+
+**Claude**
+
+- A native Anthropic provider for API credits, and a personal-account mode that uses the Claude CLI,
+  switchable at runtime on the settings page (see "AI Provider" below).
+- Stop reasons are checked on every call, only temporary failures are retried, and every call logs
+  its token usage.
+
+**Safety and data**
+
+- Requests that a browser sends from another website are refused; `ALLOWED_HOSTS` limits the host
+  names the app answers to.
+- Updates never wipe custom fields or re-send unchanged values; a correspondent or document type that
+  differs from an existing one only by case, accents or punctuation is reused instead of duplicated.
+- Undo works for every field and refuses to overwrite a newer change.
+- Settings files are written atomically; prompt templates cannot read the environment or exhaust
+  memory.
+
 ## What this fork changes
 
 The fork contains everything in upstream `main` and adds the changes below. It is used mainly with a
@@ -16,8 +50,8 @@ local vision model for OCR, so most of the work went into making unattended OCR 
 - Detects degenerate vision-model output (stopped at the token limit, stuck in a repetition loop, symbol
   noise, or a remark about the page instead of its text), retries the page and then fails, skips or
   accepts it: `OCR_DEGENERATE_PAGE_ACTION`, `OCR_DEGENERATE_RETRIES`, `OCR_DEGENERATE_RETRY_TEMPERATURE`.
-- Leaves out a page the model found no text on, such as a blank back side, instead of failing the
-  whole document (`OCR_SKIP_FAILED_PAGES`).
+- A blank page, such as a blank back side, is recognised from the image and stored as blank instead
+  of failing the whole document (`OCR_BLANK_PAGE_DETECTION`).
 - Converts HTML that a model returns into plain text and Markdown tables.
 - Strips leaked model control tokens and reasoning blocks from the stored text.
 - Optional `VISION_LLM_STOP_SEQUENCES` and `VISION_LLM_FREQUENCY_PENALTY` for models that run on.
@@ -862,7 +896,9 @@ docker compose up -d paperless-gpt
 
 Alternatively mount a volume at `CLAUDE_CONFIG_DIR` (`/app/claude`) and run `docker compose exec -it -u 10001 paperless-gpt claude auth login` once. The settings page shows whether the container's CLI is found and logged in.
 
-Related environment variables: `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_TIMEOUT` (per-call timeout, default `180s`), `CLAUDE_CODE_MAX_TURNS` (default `8`), `CLAUDE_CODE_EFFORT` (`low`…`max`, default = CLI default), `CLAUDE_CODE_EXTRA_ARGS`, `CLAUDE_CODE_BINARY`. `ANTHROPIC_API_KEY` is never passed to the CLI, so personal mode can never fall back to metered API calls.
+Related environment variables: `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_TIMEOUT` (per-call timeout, default `180s`), `CLAUDE_CODE_EFFORT` (`low`…`max`, default = CLI default), `CLAUDE_CLI_MAX_CONCURRENT` (CLI processes at once, default `2`), `CLAUDE_CODE_EXTRA_ARGS`, `CLAUDE_CODE_BINARY`.
+
+The CLI runs without any tool: the page image goes to it on standard input, it gets a fresh empty working directory for each call, and it receives only the variables it needs (never `PAPERLESS_API_TOKEN` or `ANTHROPIC_API_KEY`). A document cannot make it read files, run commands or reveal settings, whatever its text says. A saved mode that cannot start (CLI missing, not logged in) is reported in the settings page and in the log; paperless-gpt then makes no LLM calls at all instead of switching to the other mode, so personal mode never turns into metered API calls.
 
 API endpoints behind the page: `GET /api/llm-settings` (selection, active providers, catalog, readiness), `PUT /api/llm-settings` (apply), `POST /api/llm-settings/test` (probe a mode/model).
 
@@ -874,6 +910,25 @@ API endpoints behind the page: `GET /api/llm-settings` (selection, active provid
 
 | Variable                            | Description                                                                                                                                                                                   | Required | Default                    |
 | ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- | -------------------------- |
+| `ALLOWED_HOSTS` | Comma-separated host names and addresses the app may be opened with, for example `paperless-gpt.example.com,192.168.1.10:8080,localhost:8080`. An entry without a port matches every port. When set, a request sent to any other host name is refused with 421; this stops a website from reaching the app through a host name of its own that points at this server (DNS rebinding). The health probe from the machine itself is always answered. Unset: every host name is served. | No |  |
+| `AUTO_OCR_THEN_CLASSIFY` | Run metadata classification immediately after successful auto OCR, using the improved OCR text. | No | false |
+| `BACKGROUND_DOCUMENT_MAX_FAILURES` | Deprecated alias for `OCR_MAX_RETRIES`; used only when `OCR_MAX_RETRIES` is unset. | No |  |
+| `BACKGROUND_DOCUMENT_TIMEOUT` | Maximum time allowed for one background document. Set to `0` to disable the per-document timeout. When the time runs out during OCR, the pages transcribed so far stay stored and the next cycle continues with the remaining pages; such a timeout is not counted as a failure as long as new pages were stored. The final update of the document has its own two minutes. | No | 15m |
+| `CLAUDE_CLI_MAX_CONCURRENT` | Maximum number of Claude Code CLI processes running at the same time, over classification, OCR and connection tests. Each process needs about 300 MB of memory. | No | 2 |
+| `LLM_EFFORT` | Effort level for classification requests to the native Anthropic provider (`low`, `medium`, `high`, `xhigh`, `max`). Unset sends none, so the model's own default applies. An invalid value stops the service at startup. | No |  |
+| `LLM_REQUEST_TIMEOUT` | Time limit for one classification request to the native Anthropic provider, as a Go duration (e.g. `10m`). `0` disables it. A request that exceeds it fails as a temporary error. | No | 10m |
+| `MISTRAL_MODEL` | Mistral OCR model used when OCR_PROVIDER is mistral_ocr. | No | mistral-ocr-latest |
+| `OBJ_PERMISSIONS` | Permissions for newly created tags, correspondents and document types: `client`, `document`, or `none`. | No | client |
+| `OCR_BLANK_PAGE_DETECTION` | Store a page whose rendered image is blank (uniform, with practically no pixel that stands out) as a blank page without asking the OCR provider. Set to `false` to send every page. | No | true |
+| `OCR_FAILED_TAG` | Deprecated alias for `FAIL_TAG`; used only when `FAIL_TAG` is unset. | No |  |
+| `OCR_PAGE_CONCURRENCY` | How many pages of one document are rendered and sent to the OCR provider at the same time (1-16). Every page in flight holds its rendered image, so this bounds the memory a long document needs. Providers that produce hOCR always run one page at a time. | No | 2 |
+| `OCR_PAGE_TILES` | `1` sends each page as one image. `2` sends it as an upper and a lower half that overlap by about 8% of the page height, each rendered to the full `IMAGE_MAX_*` limits and sent as its own request; the two texts are joined and the lines of the overlap kept once. Doubles the requests per page. Only with `OCR_PROVIDER=llm` in `image` mode. The halves gain resolution only as far as `IMAGE_MAX_RENDER_DPI` allows. | No | 1 |
+| `OCR_SKIP_FAILED_DOCUMENTS` | Remove an auto-OCR document from the queue and apply `FAIL_TAG` immediately after an OCR failure. | No | false |
+| `OCR_SKIP_FAILED_PAGES` | Continue with the remaining pages after an individual page fails, instead of stopping the run at that page. The failed pages are recorded on the run and the document is not complete: its text is not written to paperless-ngx and it does not get the OCR-complete tag. The next run only processes the failed pages. | No | false |
+| `PAPERLESS_API_VERSION` | paperless-ngx REST API version sent with every request (`Accept: application/json; version=N`). `10` is the version of paperless-ngx 3.x; set `9` for an older paperless-ngx that does not serve version 10 yet. A version the server does not serve fails with 406 instead of changing response shapes silently. | No | 10 |
+| `PAPERLESS_GPT_CACHE_DIR` | Base directory for the page-image cache (rendered previews and OCR page images). | No | OS temp directory |
+| `PAPERLESS_HTTP_TIMEOUT` | Timeout for Paperless API requests. Set to `0` to disable the client timeout. | No | 5m |
+| `PAPERLESS_INSECURE_SKIP_VERIFY` | Set to true to skip TLS certificate verification when talking to paperless-ngx. Only for self-signed setups; weakens transport security. | No | false |
 | `PUID`                              | User ID to run the container as. See [Running as a Non-Root User](#running-as-a-non-root-user).                                                                                               | No       | 10001                      |
 | `PGID`                              | Group ID to run the container as. See [Running as a Non-Root User](#running-as-a-non-root-user).                                                                                              | No       | 10001                      |
 | `PAPERLESS_BASE_URL`                | URL of your paperless-ngx instance (e.g. `http://paperless-ngx:8000`).                                                                                                                        | Yes      |                            |
@@ -893,7 +948,6 @@ API endpoints behind the page: `GET /api/llm-settings` (selection, active provid
 | `ANTHROPIC_API_KEY`                 | Anthropic API key (required if using Anthropic/Claude).                                                                                                                                       | Cond.    |                            |
 | `CLAUDE_CODE_OAUTH_TOKEN`           | Claude subscription token from `claude setup-token`, for personal account mode. See [AI Provider](#ai-provider-api-credits-vs-personal-claude-account).                                       | No       |                            |
 | `CLAUDE_CODE_TIMEOUT`               | Timeout for one Claude Code CLI call, as a Go duration.                                                                                                                                       | No       | 180s                       |
-| `CLAUDE_CODE_MAX_TURNS`             | Upper bound on agent turns per Claude Code CLI call.                                                                                                                                          | No       | 8                          |
 | `CLAUDE_CODE_EFFORT`                | Effort level passed to the Claude Code CLI (`low`, `medium`, `high`, `xhigh`, `max`). Unset uses the CLI default.                                                                             | No       |                            |
 | `CLAUDE_CODE_EXTRA_ARGS`            | Extra space-separated flags passed to the Claude Code CLI on every call.                                                                                                                      | No       |                            |
 | `CLAUDE_CODE_BINARY`                | Path of the Claude Code CLI.                                                                                                                                                                  | No       | claude                     |
@@ -912,19 +966,25 @@ API endpoints behind the page: `GET /api/llm-settings` (selection, active provid
 | `LLM_REQUESTS_PER_MINUTE`           | Maximum requests per minute for the main LLM. Useful for managing API costs or local LLM load.                                                                                                | No       | 120                        |
 | `LLM_MAX_RETRIES`                   | Maximum retry attempts for failed main LLM requests.                                                                                                                                          | No       | 3                          |
 | `LLM_BACKOFF_MAX_WAIT`              | Maximum wait time between retries for the main LLM (e.g., `30s`).                                                                                                                             | No       | 30s                        |
+| `SHUTDOWN_TIMEOUT` | Longest time the process takes to stop after SIGTERM, as a Go duration. New requests are refused at once and background processing is cancelled; requests in flight get three quarters of this time to finish before they are cut off. The default fits the 10 seconds a container runtime waits before it kills the process; raise it together with the container's stop timeout (`stop_grace_period` in compose). | No | 8s |
 | `SUGGESTION_WORKERS`                | Number of async manual suggestion workers. Keep this at `1` for slow or local LLM backends to avoid concurrent generation overload.                                                           | No       | 1                          |
 | `SUGGESTION_JOB_TIMEOUT_SECONDS`    | Optional timeout for async manual suggestion jobs. Leave unset to disable; set a bounded value for slow local inference when jobs must not run forever.                                      | No       |                            |
 | `OCR_PROVIDER`                      | OCR provider to use (`llm`, `azure`, `google_docai`, `docling`, or `mistral_ocr`).                                                                                                             | No       | llm                        |
 | `OCR_PROCESS_MODE`                  | Method for processing documents: `image` (convert to images first), `pdf` (process PDF pages directly), or `whole_pdf` (entire PDF at once).                                                  | No       | image                      |
+| `TRUSTED_PROXIES` | Comma-separated IP addresses or CIDR ranges of reverse proxies whose `X-Forwarded-Host` header is believed. Only needed when the proxy replaces the `Host` header with its own upstream name; a proxy that passes `Host` on unchanged needs no entry. Unset: `X-Forwarded-Host` is ignored. | No |  |
+| `VISION_LLM_EFFORT` | Effort level for OCR requests to the native Anthropic provider (`low`, `medium`, `high`, `xhigh`, `max`). Unset sends none, so the model's own default applies. An invalid value stops the service at startup. | No |  |
+| `VISION_LLM_HOST` | Legacy fallback URL for a separate vision Ollama service. | No |  |
 | `VISION_LLM_PROVIDER`               | AI backend for LLM OCR (`openai`, `ollama`, `mistral`, `anthropic`, or `claudecode`). Required if OCR_PROVIDER is `llm`.                                                                      | Cond.    |                            |
 | `VISION_LLM_MODEL`                  | Model name for LLM OCR (e.g. `minicpm-v`). Required if OCR_PROVIDER is `llm`.                                                                                                                 | Cond.    |                            |
 | `VISION_LLM_REQUESTS_PER_MINUTE`    | Maximum requests per minute for the Vision LLM. Useful for managing API costs or local LLM load.                                                                                              | No       | 120                        |
 | `VISION_LLM_FREQUENCY_PENALTY`      | OpenAI-style `frequency_penalty` (-2 to 2) sent with Vision LLM OCR requests (OpenAI-compatible providers, including llama.cpp's server). Discourages repetition loops, but can damage text that legitimately repeats, such as table rows; test on real documents before enabling. Unset or `0` sends nothing. Other repetition controls (`repeat_penalty`, DRY) are not part of the OpenAI request and have to be set on the model server. | No       |                            |
+| `VISION_LLM_REQUEST_TIMEOUT` | Time limit for one OCR request to the native Anthropic provider, as a Go duration (e.g. `20m`). `0` disables it. A request that exceeds it fails as a temporary error. | No | 20m |
 | `VISION_LLM_STOP_SEQUENCES`         | Comma-separated stop strings (at most 4) sent with Vision LLM OCR requests. Use it for models that spell their end-of-turn marker as plain text (for example `<\|im_end\|>`) instead of emitting the end token and then keep generating until the token cap; the answer then ends at the marker. Unset sends nothing. | No       |                        |
 | `VISION_LLM_MAX_RETRIES`            | Maximum retry attempts for failed Vision LLM requests. For OCR, only transient errors (HTTP 429/5xx) are retried, per page; `0` disables OCR retries.                                         | No       | 3 (suggestions), 8 (OCR)   |
 | `VISION_LLM_BACKOFF_MAX_WAIT`       | Maximum wait time between retries for the Vision LLM (e.g., `30s`).                                                                                                                           | No       | 30s (suggestions), 90s (OCR) |
 | `VISION_LLM_MAX_TOKENS`             | Maximum tokens for Vision LLM OCR output.                                                                                                                                                     | No       |                            |
 | `VISION_LLM_TEMPERATURE`            | Sampling temperature for Vision OCR generation. Lower is more deterministic. Important: For OpenAI GPT-5 it must be explicitly set to `1.0`.                                                  | No       |                            |
+| `VISION_OLLAMA_HOST` | Ollama server URL used by the vision OCR model; falls back to `VISION_LLM_HOST` and then `OLLAMA_HOST`. | No |  |
 | `VISION_OLLAMA_THINK`               | (Ollama vision OCR only) Override `OLLAMA_THINK` for the vision model. Set to `false` to disable reasoning or `true` to enable it; when unset, the vision model inherits `OLLAMA_THINK` and then the model default. | No       |                            |
 | `OLLAMA_CONTEXT_LENGTH`             | (Ollama only) Integer. Sets NumCtx (context window) for the Ollama runner. If unset or 0, the model default is used.                                                                          | No       |                            |
 | `OLLAMA_TIMEOUT_SECONDS`            | (Ollama only) Per-request HTTP timeout in seconds for calls to the Ollama server. Prevents a single stalled generation from hanging the background auto-tagging/OCR loop indefinitely. Set to `0` (or negative) to disable the timeout. | No       | `300`                      |
