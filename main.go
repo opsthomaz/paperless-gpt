@@ -193,6 +193,9 @@ func main() {
 	// Initialize logrus logger
 	initLogger()
 
+	// Settings that are wrong stop the start here, all listed at once,
+	// instead of being replaced by a default nobody asked for.
+	failOnInvalidStartupConfig()
 	httpSecurity, httpSecurityErr := loadHTTPSecurityConfig()
 	if httpSecurityErr != nil {
 		log.Fatalf("%v", httpSecurityErr)
@@ -553,6 +556,11 @@ func main() {
 			}
 			log.Infof("PDF renderer ready after %v", time.Since(start).Round(time.Millisecond))
 		}()
+	} else {
+		// OCR can still be switched on while running, by changing the AI
+		// provider on the Settings page. The limits must hold then too:
+		// left at zero they mean "all pages" and "retry forever".
+		limitOcrPages, ocrMaxRetries = ocrLimitsFromEnv(os.Getenv)
 	}
 
 	// Start Background-Tasks for Auto-Tagging and Auto-OCR (if enabled)
@@ -1053,11 +1061,7 @@ func validateOrDefaultEnvVars() {
 	}
 	ocrFailedTag = failTag
 
-	if val, ok := os.LookupEnv("AUTO_TAG_COMPLETE"); ok {
-		autoTagComplete = val
-	} else {
-		autoTagComplete = "paperless-gpt-auto-complete"
-	}
+	autoTagComplete = resolveAutoTagComplete(os.LookupEnv("AUTO_TAG_COMPLETE"))
 	if autoTagComplete != "" {
 		fmt.Printf("Using %s as auto tag complete\n", autoTagComplete)
 	} else {
@@ -1295,6 +1299,27 @@ func validateOrDefaultEnvVars() {
 	}
 }
 
+// defaultAutoTagComplete is the completion tag when AUTO_TAG_COMPLETE is not
+// set at all.
+const defaultAutoTagComplete = "paperless-gpt-auto-complete"
+
+// resolveAutoTagComplete turns the AUTO_TAG_COMPLETE environment value into
+// the completion tag. Only a variable that is absent gives the default: one
+// that is present and empty switches the tag off and must never fall back to
+// the default. A value of nothing but spaces, or of a pair of quotes (what
+// `docker run --env-file` passes for AUTO_TAG_COMPLETE=""), is empty too,
+// so that no tag named `""` is created.
+func resolveAutoTagComplete(value string, set bool) string {
+	if !set {
+		return defaultAutoTagComplete
+	}
+	value = strings.TrimSpace(value)
+	if value == `""` || value == `''` {
+		return ""
+	}
+	return value
+}
+
 // isSupportedLLMProvider reports whether name is a value LLM_PROVIDER and
 // VISION_LLM_PROVIDER accept. The names are matched as written, in lower case.
 func isSupportedLLMProvider(name string) bool {
@@ -1427,7 +1452,7 @@ func loadTemplates() error {
 				return nil, fmt.Errorf("failed to read default prompt '%s': %w", name, err)
 			}
 			// #nosec G703 -- promptPath joins a fixed template name onto the prompts directory.
-			if err := os.WriteFile(promptPath, defaultContent, 0600); err != nil {
+			if err := writeFileDurably(promptPath, defaultContent, 0600); err != nil {
 				return nil, fmt.Errorf("failed to write prompt '%s': %w", name, err)
 			}
 		}
@@ -1447,7 +1472,7 @@ func loadTemplates() error {
 			if defaultContent, err := os.ReadFile(defaultPromptPath); err == nil && !bytes.Equal(defaultContent, content) {
 				// Same mode as a freshly copied default above.
 				// #nosec G703 -- promptPath joins a fixed template name onto the prompts directory.
-				if err := os.WriteFile(promptPath, defaultContent, 0600); err != nil {
+				if err := writeFileDurably(promptPath, defaultContent, 0600); err != nil {
 					log.Warnf("Prompt '%s' is an outdated default but could not be updated: %v", name, err)
 				} else {
 					log.Infof("Prompt '%s' was an unchanged earlier default; updated it to the current default", name)
