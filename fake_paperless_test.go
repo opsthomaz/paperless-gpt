@@ -62,6 +62,8 @@ type fakePaperless struct {
 
 	// onPatch runs before a document PATCH is applied (with the lock held).
 	onPatch func(f *fakePaperless, id int, body map[string]interface{})
+	// rejectPatch, when it returns true, makes a document PATCH fail with 400.
+	rejectPatch func(body map[string]interface{}) bool
 }
 
 func newFakePaperless(t *testing.T) *fakePaperless {
@@ -309,6 +311,10 @@ func (f *fakePaperless) handle(w http.ResponseWriter, r *http.Request) {
 			}
 			if f.onPatch != nil {
 				f.onPatch(f, id, in)
+			}
+			if f.rejectPatch != nil && f.rejectPatch(in) {
+				writeFakeJSON(w, 400, map[string]interface{}{"detail": "rejected"})
+				return
 			}
 			if v, ok := in["title"].(string); ok {
 				if len([]rune(v)) > 128 {

@@ -1240,6 +1240,45 @@ func (client *PaperlessClient) PatchDocument(ctx context.Context, documentID int
 	return nil
 }
 
+// isEmptyCustomFieldValue reports whether a suggested custom field value is
+// the model saying it has none: null, an empty string, an empty list.
+func isEmptyCustomFieldValue(value interface{}) bool {
+	switch v := value.(type) {
+	case nil:
+		return true
+	case string:
+		return strings.TrimSpace(v) == ""
+	case []interface{}:
+		return len(v) == 0
+	case []int:
+		return len(v) == 0
+	}
+	return false
+}
+
+// selectOptionID returns the id of the select option a value names. A value
+// that is an option's id is returned as it is; one that is an option's label
+// (ignoring case and surrounding space) becomes that option's id. Anything
+// else is returned unchanged for paperless-ngx to judge.
+func selectOptionID(value interface{}, options []SelectOption) interface{} {
+	text, ok := value.(string)
+	if !ok {
+		return value
+	}
+	text = strings.TrimSpace(text)
+	for _, option := range options {
+		if option.ID == text {
+			return option.ID
+		}
+	}
+	for _, option := range options {
+		if strings.EqualFold(strings.TrimSpace(option.Label), text) {
+			return option.ID
+		}
+	}
+	return value
+}
+
 // previousRef describes the correspondent or document type a document had
 // before an update, for the history. It returns nil when that is not known:
 // the current state could not be read and the caller's copy names nothing
@@ -1360,6 +1399,7 @@ func (client *PaperlessClient) UpdateDocuments(ctx context.Context, documents []
 	// at the API boundary so paperless-ngx's validator accepts them
 	// (see normalize_monetary.go), and to skip values it would reject.
 	var customFieldTypes map[int]string
+	var customFieldOptions map[int][]SelectOption
 	for _, d := range documents {
 		if len(d.SuggestedCustomFields) > 0 {
 			allFields, err := client.GetCustomFields(ctx)
@@ -1367,8 +1407,10 @@ func (client *PaperlessClient) UpdateDocuments(ctx context.Context, documents []
 				return fmt.Errorf("error fetching custom fields for normalization: %w", err)
 			}
 			customFieldTypes = make(map[int]string, len(allFields))
+			customFieldOptions = make(map[int][]SelectOption, len(allFields))
 			for _, f := range allFields {
 				customFieldTypes[f.ID] = f.DataType
+				customFieldOptions[f.ID] = f.ExtraData.SelectOptions
 			}
 			break
 		}
@@ -1694,7 +1736,18 @@ func (client *PaperlessClient) UpdateDocuments(ctx context.Context, documents []
 		var suggestedCustomFields []CustomFieldSuggestion
 		for _, sf := range document.SuggestedCustomFields {
 			dataType := customFieldTypes[sf.ID]
+			// No value is not a value to write: in "update" mode a null or
+			// empty answer would otherwise erase what the field holds.
+			if isEmptyCustomFieldValue(sf.Value) {
+				log.Infof("Document %d: no value suggested for custom field %q (id %d), leaving it unchanged", documentID, sf.Name, sf.ID)
+				continue
+			}
 			value := normalizeCustomFieldValue(dataType, sf.Value)
+			// paperless-ngx stores the id of a select option. A model that
+			// answers with the option's label means that option.
+			if dataType == "select" {
+				value = selectOptionID(value, customFieldOptions[sf.ID])
+			}
 			if err := validateCustomFieldValue(dataType, value); err != nil {
 				log.Warnf("Document %d: custom field %q (id %d) value %v is not valid for its %s type, skipping. (%v)", documentID, sf.Name, sf.ID, sf.Value, dataType, err)
 				continue
@@ -1872,6 +1925,11 @@ func (client *PaperlessClient) UpdateDocuments(ctx context.Context, documents []
 
 		// Check if we need to remove auto/manual tags in a separate update
 		// This happens when tags changed but resulted in an empty array (which we can't send)
+		//
+		// When that removal fails the document keeps its trigger tag. That
+		// must reach the caller as an error: reported as success, the
+		// document would be picked up and processed again at once, forever.
+		var tagRemovalErr error
 		if _, hadTagChange := originalFields["tags"]; hadTagChange {
 			if _, tagsSent := updatedFields["tags"]; !tagsSent {
 				// We detected a tag change but didn't send it because it would be empty
@@ -1882,6 +1940,7 @@ func (client *PaperlessClient) UpdateDocuments(ctx context.Context, documents []
 				currentDoc, err := client.GetDocument(ctx, documentID)
 				if err != nil {
 					log.Warnf("Failed to get current document state for tag removal: %v", err)
+					tagRemovalErr = fmt.Errorf("could not read the document to remove its processing tag: %w", err)
 				} else {
 					// Remove auto/manual tags from current tags. Work on tag
 					// IDs rather than names so tags the API user cannot see
@@ -1918,6 +1977,9 @@ func (client *PaperlessClient) UpdateDocuments(ctx context.Context, documents []
 					if err == nil {
 						tagPath := fmt.Sprintf("api/documents/%d/", documentID)
 						tagResp, err := client.Do(ctx, "PATCH", tagPath, bytes.NewBuffer(tagJsonData))
+						if err != nil {
+							tagRemovalErr = fmt.Errorf("removing the processing tag failed: %w", err)
+						}
 						if err == nil {
 							defer tagResp.Body.Close()
 							if tagResp.StatusCode == http.StatusOK {
@@ -1935,6 +1997,7 @@ func (client *PaperlessClient) UpdateDocuments(ctx context.Context, documents []
 							} else {
 								bodyBytes, _ := io.ReadAll(tagResp.Body)
 								log.Warnf("Failed to remove auto/manual tag: %d, %s", tagResp.StatusCode, string(bodyBytes))
+								tagRemovalErr = fmt.Errorf("removing the processing tag failed: %d, %s", tagResp.StatusCode, string(bodyBytes))
 							}
 						}
 					}
@@ -2002,6 +2065,9 @@ func (client *PaperlessClient) UpdateDocuments(ctx context.Context, documents []
 			}
 		}
 		client.addSummaryAfterMetadata(ctx, documentID, document.SuggestedSummary, db, isUndo, &firstPartial)
+		if tagRemovalErr != nil {
+			return fmt.Errorf("document %d was updated, but %w", documentID, tagRemovalErr)
+		}
 		log.Printf("Document %d updated successfully.", documentID)
 	}
 	if firstPartial != nil {
