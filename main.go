@@ -748,6 +748,14 @@ func serveHTTP(ctx context.Context, stop func(), app *App, router http.Handler, 
 	startWorkerPool(app, numWorkers)
 	startSuggestionWorkerPool(app, suggestionWorkerCount())
 
+	// Manual OCR jobs run outside any request: stop them with the service.
+	go func() {
+		<-ctx.Done()
+		if n := cancelRunningOCRJobs(); n > 0 {
+			log.Infof("Cancelled %d running OCR job(s) for shutdown", n)
+		}
+	}()
+
 	err := runHTTPServer(ctx, stop, router, listenInterface, backgroundDone)
 	closeDatabase(app.Database)
 	if err != nil {

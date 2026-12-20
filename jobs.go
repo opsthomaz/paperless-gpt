@@ -325,6 +325,23 @@ func (app *App) cancelOCRJob(jobID string) bool {
 	return false
 }
 
+// cancelRunningOCRJobs cancels every manual OCR job that is running, so a
+// shutdown does not wait for, or cut off without notice, a job that may take
+// many minutes. The pages a job already stored are kept and are reused when
+// the document is transcribed again. It returns the number of jobs cancelled.
+func cancelRunningOCRJobs() int {
+	jobCancellersMu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(jobCancellers))
+	for _, cancel := range jobCancellers {
+		cancels = append(cancels, cancel)
+	}
+	jobCancellersMu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+	return len(cancels)
+}
+
 func startWorkerPool(app *App, numWorkers int) {
 	for i := 0; i < numWorkers; i++ {
 		go func(workerID int) {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -232,4 +233,29 @@ func TestOCRJob_ManualRunRecordsIncompleteness(t *testing.T) {
 	assert.Equal(t, "limited to 2 of 6 pages", run.IncompleteReason)
 	assert.Equal(t, 6, run.TotalPages)
 	assert.Equal(t, 2, run.PagesStored)
+}
+
+func TestCancelRunningOCRJobs_CancelsEveryRunningJob(t *testing.T) {
+	jobCancellersMu.Lock()
+	saved := jobCancellers
+	jobCancellers = make(map[string]context.CancelFunc)
+	jobCancellersMu.Unlock()
+	t.Cleanup(func() {
+		jobCancellersMu.Lock()
+		jobCancellers = saved
+		jobCancellersMu.Unlock()
+	})
+
+	ctxA, cancelA := context.WithCancel(context.Background())
+	ctxB, cancelB := context.WithCancel(context.Background())
+	defer cancelA()
+	defer cancelB()
+	jobCancellersMu.Lock()
+	jobCancellers["a"] = cancelA
+	jobCancellers["b"] = cancelB
+	jobCancellersMu.Unlock()
+
+	assert.Equal(t, 2, cancelRunningOCRJobs())
+	assert.ErrorIs(t, ctxA.Err(), context.Canceled)
+	assert.ErrorIs(t, ctxB.Err(), context.Canceled)
 }
