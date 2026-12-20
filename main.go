@@ -193,6 +193,12 @@ func main() {
 	// Initialize logrus logger
 	initLogger()
 
+	httpSecurity, httpSecurityErr := loadHTTPSecurityConfig()
+	if httpSecurityErr != nil {
+		log.Fatalf("%v", httpSecurityErr)
+	}
+	logHTTPSecurityConfig(httpSecurity)
+
 	// Initialize content sanitization
 	if err := sanitize.Init(); err != nil {
 		log.Fatalf("Failed to initialize sanitization: %v", err)
@@ -552,16 +558,29 @@ func main() {
 	// Start Background-Tasks for Auto-Tagging and Auto-OCR (if enabled)
 	backgroundDone := StartBackgroundTasks(ctx, app)
 
+	router := newRouter(app, persistence, httpSecurity)
+	serveHTTP(ctx, stop, app, router, backgroundDone)
+}
+
+// newRouter builds the HTTP router: the protections every request passes
+// through (see http_security.go), the API and the web app. It is a function
+// of its own so that a test can walk every registered route.
+func newRouter(app *App, persistence []PersistenceIssue, httpSecurity httpSecurityConfig) *gin.Engine {
 	// Create a Gin router with the default middleware (logger and recovery),
 	// minus the access log line for successful health probes.
 	router := gin.New()
 	router.Use(gin.LoggerWithConfig(gin.LoggerConfig{Skip: skipAccessLog}), gin.Recovery())
+	// Registered on the router, not on the /api group, so a route added
+	// anywhere later is covered without anyone having to remember it.
+	router.Use(securityHeaders(), enforceAllowedHosts(httpSecurity), rejectCrossSiteRequests(httpSecurity))
 
 	// API routes
 	api := router.Group("/api")
 	// Cap request bodies so abusive callers can't exhaust memory with arbitrarily
 	// large JSON payloads (the JSON endpoints read the body fully).
 	api.Use(limitRequestBody(maxAPIBodyBytes))
+	// Bodies are JSON or nothing: an HTML form on another site cannot send that.
+	api.Use(requireJSONBody())
 	{
 		api.GET("/documents", app.documentsHandler)
 		// http://localhost:8080/api/documents/544
@@ -618,12 +637,7 @@ func main() {
 
 		// Get public Paperless environment (as set in environment variables)
 		api.GET("/paperless-url", func(c *gin.Context) {
-			baseUrl := os.Getenv("PAPERLESS_PUBLIC_URL")
-			if baseUrl == "" {
-				baseUrl = os.Getenv("PAPERLESS_BASE_URL")
-			}
-			baseUrl = strings.TrimRight(baseUrl, "/")
-			c.JSON(http.StatusOK, gin.H{"url": baseUrl})
+			c.JSON(http.StatusOK, gin.H{"url": paperlessLinkBaseURL()})
 		})
 
 		// Get version information
@@ -710,6 +724,11 @@ func main() {
 		})
 	}
 
+	return router
+}
+
+// serveHTTP starts the job workers and serves requests until shutdown.
+func serveHTTP(ctx context.Context, stop func(), app *App, router http.Handler, backgroundDone <-chan struct{}) {
 	// Start OCR worker pool
 	numWorkers := 1 // Number of workers to start
 	startWorkerPool(app, numWorkers)
@@ -732,11 +751,7 @@ func runHTTPServer(
 	}
 	log.Infoln("Server started on interface", addr)
 
-	server := &http.Server{
-		Addr:              addr,
-		Handler:           handler,
-		ReadHeaderTimeout: 15 * time.Second,
-	}
+	server := newHTTPServer(addr, handler)
 	serverErr := make(chan error, 1)
 	go func() {
 		serverErr <- server.ListenAndServe()
@@ -767,6 +782,33 @@ func runHTTPServer(
 	}
 
 	return unexpectedServerErr
+}
+
+// newHTTPServer sets the timeouts that keep a slow or silent client from
+// holding a connection, and a handler waiting for its request body, forever.
+// There is deliberately no WriteTimeout: generating suggestions or OCR for a
+// request can take minutes, and the answer must still be delivered.
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 15 * time.Second,
+		// Covers the request body. Bodies are at most maxAPIBodyBytes of JSON.
+		ReadTimeout: 2 * time.Minute,
+		IdleTimeout: 2 * time.Minute,
+	}
+}
+
+// paperlessLinkBaseURL is the address the web app builds links to documents
+// from: PAPERLESS_PUBLIC_URL when it is set, because the address paperless-gpt
+// itself uses (PAPERLESS_BASE_URL, often a container name) usually means
+// nothing to a browser.
+func paperlessLinkBaseURL() string {
+	baseURL := strings.TrimSpace(os.Getenv("PAPERLESS_PUBLIC_URL"))
+	if baseURL == "" {
+		baseURL = os.Getenv("PAPERLESS_BASE_URL")
+	}
+	return strings.TrimRight(strings.TrimSpace(baseURL), "/")
 }
 
 func printVersion() {
@@ -844,8 +886,17 @@ func (app *App) isOcrEnabled() bool {
 // limitRequestBody rejects request bodies larger than maxBytes: reading past
 // the limit fails, so a handler that decodes the body answers with an error
 // instead of buffering it all.
+//
+// A body that already declares a larger size is refused with 413 before any
+// handler runs. One of unknown size (chunked) is cut off while it is read.
 func limitRequestBody(maxBytes int64) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if c.Request.ContentLength > maxBytes {
+			c.AbortWithStatusJSON(http.StatusRequestEntityTooLarge, gin.H{
+				"error": fmt.Sprintf("Request body too large (limit %d bytes)", maxBytes),
+			})
+			return
+		}
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBytes)
 		c.Next()
 	}

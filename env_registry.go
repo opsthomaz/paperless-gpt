@@ -32,6 +32,7 @@ var envCategoryOrder = []string{
 // consumed by the container entrypoint / cloud SDKs (PUID, PGID,
 // GOOGLE_APPLICATION_CREDENTIALS) that never appear as os.Getenv calls in Go.
 var envRegistry = []EnvVar{
+	{Name: "ALLOWED_HOSTS", Category: "Server & container", Secret: false, Default: "", Description: "Comma-separated host names and addresses the app may be opened with, for example `paperless-gpt.example.com,192.168.1.10:8080,localhost:8080`. An entry without a port matches every port. When set, a request sent to any other host name is refused with 421; this stops a website from reaching the app through a host name of its own that points at this server (DNS rebinding). The health probe from the machine itself is always answered. Unset: every host name is served."},
 	{Name: "ANTHROPIC_API_KEY", Category: "LLM", Secret: true, Default: "", Description: "Anthropic API key (required if using Anthropic/Claude)."},
 	{Name: "AUTO_GENERATE_CORRESPONDENTS", Category: "Tags & automation", Secret: false, Default: "true", Description: "Generate correspondents automatically if `paperless-gpt-auto` is used."},
 	{Name: "AUTO_GENERATE_CREATED_DATE", Category: "Tags & automation", Secret: false, Default: "true", Description: "Generate the created dates automatically if `paperless-gpt-auto` is used."},
@@ -81,7 +82,7 @@ var envRegistry = []EnvVar{
 	{Name: "IMAGE_MAX_PIXEL_DIMENSION", Category: "Processing & limits", Secret: false, Default: "10000", Description: "Maximum pixels along any side when rendering document pages to images."},
 	{Name: "IMAGE_MAX_RENDER_DPI", Category: "Processing & limits", Secret: false, Default: "600", Description: "Maximum DPI used when rendering document pages to images."},
 	{Name: "IMAGE_MAX_TOTAL_PIXELS", Category: "Processing & limits", Secret: false, Default: "40000000", Description: "Maximum total pixel count (width × height) when rendering document pages to images."},
-	{Name: "LISTEN_INTERFACE", Category: "Server & container", Secret: false, Default: "8080", Description: "Network interface to listen on."},
+	{Name: "LISTEN_INTERFACE", Category: "Server & container", Secret: false, Default: ":8080", Description: "Address to listen on, as `host:port` or `:port` (all interfaces)."},
 	{Name: "LLM_BACKOFF_MAX_WAIT", Category: "LLM", Secret: false, Default: "30s", Description: "Maximum wait time between retries for the main LLM (e.g., `30s`)."},
 	{Name: "LLM_LANGUAGE", Category: "Processing & limits", Secret: false, Default: "English", Description: "Likely language for documents (e.g. `English`). Appears in the prompt to help the LLM."},
 	{Name: "LLM_MAX_RETRIES", Category: "LLM", Secret: false, Default: "3", Description: "Maximum retry attempts for failed main LLM requests."},
@@ -126,7 +127,7 @@ var envRegistry = []EnvVar{
 	{Name: "PAPERLESS_GPT_CACHE_DIR", Category: "Connection", Secret: false, Default: "OS temp directory", Description: "Base directory for the page-image cache (rendered previews and OCR page images)."},
 	{Name: "PAPERLESS_HTTP_TIMEOUT", Category: "Connection", Secret: false, Default: "5m", Description: "Timeout for Paperless API requests. Set to `0` to disable the client timeout."},
 	{Name: "PAPERLESS_INSECURE_SKIP_VERIFY", Category: "Connection", Secret: false, Default: "false", Description: "Set to true to skip TLS certificate verification when talking to paperless-ngx. Only for self-signed setups; weakens transport security."},
-	{Name: "PAPERLESS_PUBLIC_URL", Category: "Connection", Secret: false, Default: "", Description: "Public URL for Paperless (if different from `PAPERLESS_BASE_URL`)."},
+	{Name: "PAPERLESS_PUBLIC_URL", Category: "Connection", Secret: false, Default: "", Description: "Address of paperless-ngx as a browser reaches it, e.g. `https://paperless.example.com`. Links to documents in the web app are built from it. Unset: `PAPERLESS_BASE_URL` is used, which a browser often cannot reach (a container name). Must be an absolute http(s) URL."},
 	{Name: "PDF_COPY_METADATA", Category: "PDF & hOCR", Secret: false, Default: "true", Description: "Whether to copy metadata from the original document to the uploaded PDF. Only applicable when using PDF_UPLOAD."},
 	{Name: "PDF_OCR_COMPLETE_TAG", Category: "PDF & hOCR", Secret: false, Default: "paperless-gpt-ocr-complete", Description: "Tag used to mark documents as OCR-processed. Created automatically in paperless-ngx at startup if it does not exist (when `PDF_OCR_TAGGING` is enabled)."},
 	{Name: "PDF_OCR_TAGGING", Category: "PDF & hOCR", Secret: false, Default: "true", Description: "Whether to add a tag to mark documents as OCR-processed."},
@@ -142,6 +143,7 @@ var envRegistry = []EnvVar{
 	{Name: "SUGGESTION_WORKERS", Category: "Processing & limits", Secret: false, Default: "1", Description: "Number of async manual suggestion workers. Keep this at `1` for slow or local LLM backends to avoid concurrent generation overload."},
 	{Name: "TAGS_AUTO_CREATE", Category: "Tags & automation", Secret: false, Default: "", Description: "Deprecated alias for `CREATE_NEW_TAGS`."},
 	{Name: "TOKEN_LIMIT", Category: "Processing & limits", Secret: false, Default: "", Description: "Maximum tokens allowed for prompts/content. Set to `0` to disable limit. Useful for smaller LLMs."},
+	{Name: "TRUSTED_PROXIES", Category: "Server & container", Secret: false, Default: "", Description: "Comma-separated IP addresses or CIDR ranges of reverse proxies whose `X-Forwarded-Host` header is believed. Only needed when the proxy replaces the `Host` header with its own upstream name; a proxy that passes `Host` on unchanged needs no entry. Unset: `X-Forwarded-Host` is ignored."},
 	{Name: "VISION_LLM_BACKOFF_MAX_WAIT", Category: "OCR", Secret: false, Default: "30s", Description: "Maximum wait time between retries for the Vision LLM (e.g., `30s`)."},
 	{Name: "VISION_LLM_FREQUENCY_PENALTY", Category: "OCR", Secret: false, Default: "", Description: "OpenAI-style `frequency_penalty` (-2 to 2) sent with Vision LLM OCR requests to providers that accept it. Discourages repetition loops but can damage text that legitimately repeats, such as table rows. Unset or `0` sends nothing."},
 	{Name: "VISION_LLM_STOP_SEQUENCES", Category: "OCR", Secret: false, Default: "", Description: "Comma-separated stop strings (at most 4) sent with Vision LLM OCR requests. Use it for models that spell their end-of-turn marker as plain text (for example `<|im_end|>`) and then keep generating until the token cap. Unset sends nothing."},
