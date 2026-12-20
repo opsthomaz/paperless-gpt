@@ -77,7 +77,35 @@ RUN sed -i \
 # Build the binary using caching for both go modules and build cache
 RUN CGO_ENABLED=1 GOMAXPROCS=$(nproc) go build -tags musl -o paperless-gpt .
 
-# Stage 3: Create a lightweight image with just the binary
+# Stage 3: Fetch the Claude Code CLI. Personal-account mode (LLM mode "personal"
+# in the settings UI) drives it with `claude -p`, so calls use a Claude
+# subscription instead of API credits. The binary is pinned by version and
+# SHA-256 from the release manifest
+# (https://downloads.claude.ai/claude-code-releases/<version>/manifest.json);
+# the musl build runs on Alpine without glibc.
+#
+# Only the amd64 build is pinned. An image for another architecture is built
+# without the CLI: personal-account mode then reports that the CLI is missing,
+# everything else works. Without BuildKit, TARGETARCH is empty and the amd64
+# binary is fetched.
+FROM docker.io/alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS claude-cli
+
+ARG TARGETARCH
+ARG CLAUDE_CODE_VERSION=2.1.282
+ARG CLAUDE_CODE_PLATFORM=linux-x64-musl
+ARG CLAUDE_CODE_SHA256=e01fc77a210c54acf69205db13d8d50d11fa6ac62b81b6c6201de8440c293b0d
+
+RUN mkdir -p /claude-cli \
+    && if [ -z "${TARGETARCH}" ] || [ "${TARGETARCH}" = "amd64" ]; then \
+        apk add --no-cache curl \
+        && curl -fsSL -o /claude-cli/claude "https://downloads.claude.ai/claude-code-releases/${CLAUDE_CODE_VERSION}/${CLAUDE_CODE_PLATFORM}/claude" \
+        && echo "${CLAUDE_CODE_SHA256}  /claude-cli/claude" | sha256sum -c - \
+        && chmod 755 /claude-cli/claude; \
+    else \
+        echo "Claude Code CLI is not pinned for ${TARGETARCH}: building without it"; \
+    fi
+
+# Stage 4: Create a lightweight image with the binary and the CLI
 FROM docker.io/alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 
 ARG VERSION
@@ -93,6 +121,15 @@ LABEL org.opencontainers.image.title="paperless-gpt" \
 
 ENV GIN_MODE=release
 
+# Claude Code CLI state (credentials from `claude auth login`, settings) lives in
+# CLAUDE_CONFIG_DIR; mount a volume there to persist it. The CLI must never
+# self-update inside the image, and headless calls skip telemetry and update
+# checks. Auth for personal-account mode: CLAUDE_CODE_OAUTH_TOKEN (from
+# `claude setup-token`).
+ENV CLAUDE_CONFIG_DIR=/app/claude \
+    DISABLE_AUTOUPDATER=1 \
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+
 # Install necessary runtime dependencies
 RUN apk add --no-cache \
     ca-certificates \
@@ -103,6 +140,11 @@ WORKDIR /app/
 
 # Copy the Go binary from the builder stage
 COPY --from=builder /app/paperless-gpt .
+
+# Claude Code CLI for personal-account mode (absent on architectures it is
+# not pinned for); fail the build if it is there but cannot run.
+COPY --from=claude-cli /claude-cli/ /usr/local/bin/
+RUN if [ -e /usr/local/bin/claude ]; then /usr/local/bin/claude --version; fi
 
 # Copy the entrypoint script
 COPY entrypoint.sh .

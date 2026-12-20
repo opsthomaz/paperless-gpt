@@ -22,6 +22,8 @@ services:
       - paperless-gpt-config:/app/config
       - paperless-gpt-db:/app/db
       - paperless-gpt-prompts:/app/prompts
+      # State of the Claude Code CLI (only used in personal account mode).
+      - paperless-gpt-claude:/app/claude
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -44,3 +46,4 @@ volumes:
   paperless-gpt-config:
   paperless-gpt-db:
   paperless-gpt-prompts:
+  paperless-gpt-claude:

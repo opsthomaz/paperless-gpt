@@ -7,6 +7,9 @@ set -e
 # mkdir/chown/su-exec. The binary runs directly as the container's user.
 if [ "$(id -u)" -ne 0 ]; then
     mkdir -p /app/config /app/db /app/prompts
+    # State of the Claude Code CLI (personal-account mode). Optional: without
+    # a volume there, an unprivileged user cannot create it.
+    mkdir -p /app/claude 2>/dev/null || true
     exec /app/paperless-gpt
 fi
 
@@ -51,11 +54,11 @@ fi
 
 # Create necessary directories
 umask 027
-mkdir -p /app/prompts /app/config /app/db /home/paperless-gpt
+mkdir -p /app/prompts /app/config /app/db /app/claude /home/paperless-gpt
 
 # Only mutable state belongs to the runtime account. The executable,
 # entrypoint, and bundled defaults remain root-owned and non-writable.
-for MUTABLE_DIR in /app/prompts /app/config /app/db /home/paperless-gpt; do
+for MUTABLE_DIR in /app/prompts /app/config /app/db /app/claude /home/paperless-gpt; do
     # Reclaim the mount root first so restarts work with only CHOWN, SETUID,
     # and SETGID capabilities even when the previous run left it mode 0750.
     chown 0:0 "${MUTABLE_DIR}"
