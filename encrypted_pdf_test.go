@@ -21,7 +21,7 @@ import (
 func encryptPDF(t *testing.T, pdf []byte, conf *model.Configuration) []byte {
 	t.Helper()
 	var out bytes.Buffer
-	require.NoError(t, api.Encrypt(bytes.NewReader(pdf), &out, conf))
+	require.NoError(t, api.Encrypt(context.Background(), bytes.NewReader(pdf), &out, conf))
 	return out.Bytes()
 }
 

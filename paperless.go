@@ -2597,12 +2597,12 @@ func (client *PaperlessClient) DownloadDocumentAsPDF(ctx context.Context, docume
 		// Preserve the basename so pdfcpu emits original_1.pdf, etc.
 		splitSourcePath = filepath.Join(trimDir, "original.pdf")
 		selection := []string{fmt.Sprintf("1-%d", pagesToProcess)}
-		if err := api.TrimFile(originalPDFPath, splitSourcePath, selection, nil); err != nil {
+		if err := api.TrimFile(ctx, originalPDFPath, splitSourcePath, selection, nil); err != nil {
 			return nil, nil, 0, fmt.Errorf("error trimming PDF to page limit: %w", err)
 		}
 	}
 
-	err = api.SplitFile(splitSourcePath, docDir, 1, nil)
+	err = api.SplitFile(ctx, splitSourcePath, docDir, 1, nil)
 	if err != nil {
 		return nil, nil, 0, fmt.Errorf("error splitting PDF: %w", err)
 	}
