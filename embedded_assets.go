@@ -38,6 +38,14 @@ func serveEmbeddedFile(c *gin.Context, prefix string, filepath string) {
 		return
 	}
 
+	// A path that names a directory of the embedded tree ("/assets/",
+	// "/assets/x/..") is not a file to serve.
+	content, ok := f.(io.ReadSeeker)
+	if stat.IsDir() || !ok {
+		http.Error(c.Writer, http.StatusText(http.StatusNotFound), http.StatusNotFound)
+		return
+	}
+
 	// Serve the file
-	http.ServeContent(c.Writer, c.Request, stat.Name(), stat.ModTime(), f.(io.ReadSeeker))
+	http.ServeContent(c.Writer, c.Request, stat.Name(), stat.ModTime(), content)
 }
