@@ -60,11 +60,11 @@ FROM docker.io/golang:1.27.5-alpine3.25@sha256:8a75a689dd0c842764e6df05ff6d8a06f
 WORKDIR /app
 
 # Package versions for Renovate
-# renovate: datasource=repology depName=alpine_3_24/gcc versioning=loose
+# renovate: datasource=repology depName=alpine_3_25/gcc versioning=loose
 ENV GCC_VERSION="15.2.0-r9"
-# renovate: datasource=repology depName=alpine_3_24/musl-dev versioning=loose
+# renovate: datasource=repology depName=alpine_3_25/musl-dev versioning=loose
 ENV MUSL_DEV_VERSION="1.2.6-r7"
-# renovate: datasource=repology depName=alpine_3_24/sed versioning=loose
+# renovate: datasource=repology depName=alpine_3_25/sed versioning=loose
 ENV SED_VERSION="4.10-r0"
 
 # Install necessary packages with pinned versions
