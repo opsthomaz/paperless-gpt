@@ -1,5 +1,6 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { fetchErrorMessage } from '../apiError';
 
 // Global prompt files that AI workflows can replace with their own version,
 // keyed by file name, valued by the workflow prompt key.
@@ -22,12 +23,26 @@ interface WorkflowSummary {
 const PromptsEditor: React.FC = () => {
   const [prompts, setPrompts] = useState<Record<string, string>>({});
   const [selectedPrompt, setSelectedPrompt] = useState<string>('');
-  const [content, setContent] = useState<string>('');
+  // Edits that are not saved yet, by file name. Kept per file, so looking at
+  // another prompt and coming back loses nothing.
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isSaving, setIsSaving] = useState<boolean>(false);
-  const [error, setError] = useState<string | null>(null);
+  // Two different failures: without the list there is nothing to edit; a
+  // failed save must leave the editor, and the text in it, on screen.
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [workflows, setWorkflows] = useState<WorkflowSummary[]>([]);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const editorRef = useRef<HTMLDivElement>(null);
+
+  const content = drafts[selectedPrompt] ?? prompts[selectedPrompt] ?? '';
+  const isDirty =
+    selectedPrompt !== '' &&
+    selectedPrompt in drafts &&
+    drafts[selectedPrompt] !== prompts[selectedPrompt];
+  const unsaved = Object.keys(drafts).filter((name) => drafts[name] !== prompts[name]);
 
   useEffect(() => {
     fetch('./api/workflows')
@@ -39,97 +54,142 @@ const PromptsEditor: React.FC = () => {
   useEffect(() => {
     const controller = new AbortController();
     fetch('./api/prompts', { signal: controller.signal })
-      .then((res) => {
+      .then(async (res) => {
         if (!res.ok) {
-          throw new Error('Network response was not ok');
+          throw new Error(await fetchErrorMessage(res, 'Could not load the prompts.'));
         }
         return res.json();
       })
       .then((data) => {
         setPrompts(data);
-        const first = Object.keys(data).sort()[0];
-        if (first) {
-          setSelectedPrompt(first);
-          setContent(data[first] ?? '');
-        }
+        setSelectedPrompt((current) => current || Object.keys(data).sort()[0] || '');
         setIsLoading(false);
       })
       .catch((err) => {
-        if (err.name !== 'AbortError') setError(err.message);
+        if (err.name === 'AbortError') return;
+        setLoadError(err.message || 'Could not load the prompts.');
         setIsLoading(false);
       });
     return () => controller.abort();
-  }, []);
+  }, [loadAttempt]);
+
+  // The success note goes away by itself; an error stays until the next
+  // attempt, so it cannot be missed.
+  useEffect(() => {
+    if (!successMessage) return;
+    const timer = setTimeout(() => setSuccessMessage(null), 3000);
+    return () => clearTimeout(timer);
+  }, [successMessage]);
+
+  // Leaving or reloading the page with unsaved edits asks first.
+  const hasUnsaved = unsaved.length > 0;
+  useEffect(() => {
+    if (!hasUnsaved) return;
+    const warn = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [hasUnsaved]);
 
   const handleSave = useCallback(() => {
-    if (!selectedPrompt) return;
+    if (!selectedPrompt || !isDirty) return;
+    const filename = selectedPrompt;
+    const saved = content;
 
     setIsSaving(true);
+    setSaveError(null);
+    setSuccessMessage(null);
     fetch('./api/prompts', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        filename: selectedPrompt,
-        content: content,
+        filename,
+        content: saved,
       }),
     })
-      .then((res) => {
+      .then(async (res) => {
         if (!res.ok) {
-          const ct = res.headers.get('content-type') || '';
-          if (ct.includes('application/json')) {
-            return res.json().then((err) => { throw new Error(err.error || 'Failed to save prompt'); });
-          }
-          return res.text().then((txt) => { throw new Error(txt || 'Failed to save prompt'); });
+          throw new Error(await fetchErrorMessage(res, 'Could not save the prompt.'));
         }
         return res.json();
       })
       .then(() => {
-        setPrompts((prev) => ({ ...prev, [selectedPrompt]: content }));
+        setPrompts((prev) => ({ ...prev, [filename]: saved }));
+        // Keep what was typed while the request was on its way.
+        setDrafts((prev) => {
+          if (prev[filename] !== saved) return prev;
+          const rest = { ...prev };
+          delete rest[filename];
+          return rest;
+        });
         setSuccessMessage('Prompt saved successfully!');
-        setTimeout(() => setSuccessMessage(null), 3000);
       })
       .catch((err) => {
-        setError(err.message);
-        setTimeout(() => setError(null), 5000);
+        setSaveError(
+          err instanceof TypeError
+            ? 'Could not save the prompt: the paperless-gpt backend did not answer.'
+            : err.message || 'Could not save the prompt.'
+        );
       })
       .finally(() => setIsSaving(false));
-  }, [content, selectedPrompt]);
+  }, [content, isDirty, selectedPrompt]);
 
+  // Ctrl/Cmd+S saves while the focus is in the editor, and only then: the
+  // other panels on the Settings page have their own save buttons.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const isModS = (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's';
-      if (isModS) {
-        e.preventDefault();
-        if (!isSaving && selectedPrompt) handleSave();
-      }
+      if (!isModS) return;
+      if (!editorRef.current?.contains(document.activeElement)) return;
+      e.preventDefault();
+      if (!isSaving) handleSave();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleSave, isSaving, selectedPrompt]);
+  }, [handleSave, isSaving]);
 
   if (isLoading) {
-    return <div className="p-4">Loading prompts...</div>;
+    return <div className="p-4" role="status">Loading prompts...</div>;
   }
 
-  if (error && !successMessage) {
-    return <div className="p-4 text-red-500">Error: {error}</div>;
+  if (loadError) {
+    return (
+      <div className="p-4" role="alert">
+        <p className="text-red-500">{loadError}</p>
+        <button
+          type="button"
+          onClick={() => {
+            setIsLoading(true);
+            setLoadError(null);
+            setLoadAttempt((n) => n + 1);
+          }}
+          className="mt-3 rounded-md bg-gray-200 px-4 py-2 text-sm font-medium text-gray-800 dark:bg-gray-700 dark:text-gray-200"
+        >
+          Try again
+        </button>
+      </div>
+    );
   }
 
   return (
-    <div className="p-6 bg-gray-100 dark:bg-gray-900">
+    <div ref={editorRef} className="p-6 bg-gray-100 dark:bg-gray-900">
       <h1 className="text-3xl font-bold mb-6 text-gray-800 dark:text-gray-200">Edit Prompts</h1>
 
       {successMessage && (
-        <div className="fixed bottom-4 right-4 bg-green-500 text-white px-6 py-3 rounded-lg shadow-lg" role="alert">
+        <div className="fixed bottom-4 right-4 bg-green-500 text-white px-6 py-3 rounded-lg shadow-lg" role="status">
           <span className="block sm:inline">{successMessage}</span>
         </div>
       )}
-      
-      {error && (
-        <div className="bg-red-100 border border-red-400 text-red-700 px-4 py-3 rounded relative mb-4" role="alert">
-          <span className="block sm:inline">{error}</span>
+
+      {saveError && (
+        <div className="bg-red-100 border border-red-400 text-red-700 px-4 py-3 rounded relative mb-4 flex items-start justify-between gap-3" role="alert">
+          <span>{saveError} Your text is still in the editor.</span>
+          <button type="button" className="shrink-0 underline" onClick={() => setSaveError(null)}>
+            Dismiss
+          </button>
         </div>
       )}
 
@@ -139,14 +199,23 @@ const PromptsEditor: React.FC = () => {
             <h2 className="text-xl font-semibold mb-4 text-gray-700 dark:text-gray-300">Available Prompts</h2>
             <ul>
               {Object.keys(prompts).sort().map((filename) => (
-              <li key={filename}
-                  className={`p-2 rounded cursor-pointer transition-colors duration-200 ${selectedPrompt === filename ? 'bg-blue-500 text-white' : 'hover:bg-gray-200 dark:hover:bg-gray-700 text-gray-800 dark:text-gray-300'}`}
-                  onClick={() => {
-                    setSelectedPrompt(filename);
-                    setContent(prompts[filename] ?? '');
-                  }}
-                >
-                  {filename.replace(/_/g, ' ').replace('.tmpl', '')}
+                <li key={filename}>
+                  <button
+                    type="button"
+                    aria-current={selectedPrompt === filename ? 'true' : undefined}
+                    className={`w-full p-2 rounded text-left transition-colors duration-200 ${selectedPrompt === filename ? 'bg-blue-500 text-white' : 'hover:bg-gray-200 dark:hover:bg-gray-700 text-gray-800 dark:text-gray-300'}`}
+                    onClick={() => {
+                      setSelectedPrompt(filename);
+                      setSaveError(null);
+                    }}
+                  >
+                    {filename.replace(/_/g, ' ').replace('.tmpl', '')}
+                    {unsaved.includes(filename) && (
+                      <span className="ml-2 text-xs font-semibold" title="Not saved yet">
+                        • unsaved
+                      </span>
+                    )}
+                  </button>
                 </li>
               ))}
             </ul>
@@ -175,17 +244,37 @@ const PromptsEditor: React.FC = () => {
                 );
               })()}
               <textarea
+                aria-label={`Content of ${selectedPrompt}`}
                 className="w-full h-96 p-3 border border-gray-300 dark:border-gray-600 rounded-md font-mono text-sm bg-gray-50 dark:bg-gray-700 text-gray-900 dark:text-gray-200 focus:ring-2 focus:ring-blue-500 focus:border-transparent transition"
                 value={content}
-                onChange={(e) => setContent(e.target.value)}
+                onChange={(e) => {
+                  const value = e.target.value;
+                  setDrafts((prev) => ({ ...prev, [selectedPrompt]: value }));
+                }}
               />
-              <div className="flex justify-end mt-6">
+              <div className="flex items-center justify-end gap-4 mt-6">
+                {isDirty && !isSaving && (
+                  <button
+                    type="button"
+                    className="text-sm text-gray-600 underline dark:text-gray-400"
+                    onClick={() =>
+                      setDrafts((prev) => {
+                        const rest = { ...prev };
+                        delete rest[selectedPrompt];
+                        return rest;
+                      })
+                    }
+                  >
+                    Discard changes
+                  </button>
+                )}
                 <button
+                  type="button"
                   onClick={handleSave}
-                  disabled={isSaving}
+                  disabled={isSaving || !isDirty}
                   aria-busy={isSaving}
                   className={`px-6 py-2 rounded-md font-semibold focus:outline-none focus:ring-2 focus:ring-offset-2 transition-transform transform ${
-                    isSaving
+                    isSaving || !isDirty
                       ? 'bg-blue-400 text-white cursor-not-allowed'
                       : 'bg-blue-600 text-white hover:bg-blue-700 hover:scale-105 focus:ring-blue-500'
                   }`}

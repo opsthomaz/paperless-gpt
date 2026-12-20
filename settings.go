@@ -2,10 +2,14 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 )
 
 const (
@@ -71,10 +75,11 @@ func (app *App) effectiveOCROptionsForWorkflow(wf WorkflowConfig) OCROptions {
 
 // updateOCRDefaults merges new OCR defaults into settings and persists them.
 func updateOCRDefaults(defaults OCRDefaults) error {
-	settingsMutex.Lock()
-	defer settingsMutex.Unlock()
-	settings.OCR = defaults
-	return saveSettingsLocked()
+	_, err := updateSettings(func(next *Settings) error {
+		next.OCR = defaults
+		return nil
+	})
+	return err
 }
 
 // ocrDefaultsSources reports, per run option, whether the effective value
@@ -115,22 +120,233 @@ func logOCRSettingsOverrides() {
 	}
 }
 
-// saveSettingsLocked performs the actual saving without locking the mutex.
-// This is to be called from functions that already hold the lock.
+// settingsSaveMu serialises changes to the settings. It is held while the
+// file is written; settingsMutex is not, so that reading the settings (which
+// the background pipeline does for every document) never waits for a disk.
+// Lock order: settingsSaveMu before settingsMutex.
+var settingsSaveMu sync.Mutex
+
+// settingsUnknownKeys holds the top-level keys of settings.json that this
+// version does not know: written by a newer version, or left by an older
+// one. They are written back unchanged on every save, so switching versions
+// back and forth loses nothing. Guarded by settingsMutex.
+var settingsUnknownKeys map[string]json.RawMessage
+
+// settingsUpdate is a partial change to the settings: a nil field is left as
+// it is.
+type settingsUpdate struct {
+	CustomFieldsEnable      *bool   `json:"custom_fields_enable"`
+	CustomFieldsSelectedIDs *[]int  `json:"custom_fields_selected_ids"`
+	CustomFieldsWriteMode   *string `json:"custom_fields_write_mode"`
+	TagsAutoCreate          *bool   `json:"tags_auto_create"`
+}
+
+// settingsValidationError marks a settings change that was refused because
+// of what it contains, as opposed to one that could not be written.
+type settingsValidationError struct{ msg string }
+
+func (e *settingsValidationError) Error() string { return e.msg }
+
+// customFieldsWriteModes are the values UpdateDocuments understands. Any
+// other value makes it write no custom fields at all, without an error.
+var customFieldsWriteModes = []string{"append", "update", "replace"}
+
+// applySettingsUpdate validates a partial change and makes it permanent. The
+// returned settings are a copy of the result. Nothing changes, in memory or
+// on disk, when the change is invalid or cannot be written.
+func applySettingsUpdate(update settingsUpdate) (Settings, error) {
+	return updateSettings(func(next *Settings) error {
+		if update.CustomFieldsWriteMode != nil {
+			if !slices.Contains(customFieldsWriteModes, *update.CustomFieldsWriteMode) {
+				return &settingsValidationError{fmt.Sprintf("custom_fields_write_mode must be one of: %s", strings.Join(customFieldsWriteModes, ", "))}
+			}
+			next.CustomFieldsWriteMode = *update.CustomFieldsWriteMode
+		}
+		if update.CustomFieldsSelectedIDs != nil {
+			ids := slices.Clone(*update.CustomFieldsSelectedIDs)
+			if ids == nil {
+				ids = []int{}
+			}
+			for _, id := range ids {
+				if id <= 0 {
+					return &settingsValidationError{"custom_fields_selected_ids must be positive custom field IDs"}
+				}
+			}
+			next.CustomFieldsSelectedIDs = ids
+		}
+		if update.CustomFieldsEnable != nil {
+			next.CustomFieldsEnable = *update.CustomFieldsEnable
+		}
+		if update.TagsAutoCreate != nil {
+			next.TagsAutoCreate = *update.TagsAutoCreate
+		}
+		return nil
+	})
+}
+
+// cachedCustomFields returns a copy of the custom fields last fetched from
+// paperless-ngx.
+func cachedCustomFields() []CustomField {
+	customFieldsCacheMu.RLock()
+	defer customFieldsCacheMu.RUnlock()
+	return slices.Clone(customFieldsCache)
+}
+
+// currentSettings returns a copy of the settings that shares no memory with
+// the live ones.
+func currentSettings() Settings {
+	settingsMutex.RLock()
+	defer settingsMutex.RUnlock()
+	return cloneSettings(settings)
+}
+
+func cloneSettings(s Settings) Settings {
+	clone := s
+	clone.CustomFieldsSelectedIDs = slices.Clone(s.CustomFieldsSelectedIDs)
+	clone.Workflows = slices.Clone(s.Workflows)
+	clone.OCR = OCRDefaults{
+		LimitPages:      clonePtr(s.OCR.LimitPages),
+		ProcessMode:     clonePtr(s.OCR.ProcessMode),
+		UploadPDF:       clonePtr(s.OCR.UploadPDF),
+		ReplaceOriginal: clonePtr(s.OCR.ReplaceOriginal),
+		CopyMetadata:    clonePtr(s.OCR.CopyMetadata),
+	}
+	return clone
+}
+
+func clonePtr[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+// updateSettings changes the settings: mutate works on a copy, the copy is
+// written to settings.json, and only then does it replace the live settings.
+// An error from mutate or from writing leaves both as they were.
+//
+// settingsMutex is held only to copy the settings out and to swap the result
+// in, never while mutate runs or the file is written.
+func updateSettings(mutate func(next *Settings) error) (Settings, error) {
+	settingsSaveMu.Lock()
+	defer settingsSaveMu.Unlock()
+
+	settingsMutex.RLock()
+	next := cloneSettings(settings)
+	unknown := settingsUnknownKeys
+	settingsMutex.RUnlock()
+
+	if err := mutate(&next); err != nil {
+		return Settings{}, err
+	}
+	if err := writeSettingsFile(next, unknown); err != nil {
+		return Settings{}, err
+	}
+
+	settingsMutex.Lock()
+	settings = next
+	settingsMutex.Unlock()
+	return cloneSettings(next), nil
+}
+
+// saveSettingsLocked writes the live settings to settings.json. The caller
+// holds settingsMutex for writing; it is for startup code that changes the
+// settings in place. Changes made while requests are served go through
+// updateSettings.
 func saveSettingsLocked() error {
+	return writeSettingsFile(settings, settingsUnknownKeys)
+}
+
+// settingsKnownKeys returns the top-level JSON keys of Settings.
+func settingsKnownKeys() map[string]bool {
+	known := map[string]bool{}
+	t := reflect.TypeOf(Settings{})
+	for i := 0; i < t.NumField(); i++ {
+		name, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ",")
+		if name != "" && name != "-" {
+			known[name] = true
+		}
+	}
+	return known
+}
+
+// marshalSettings renders settings.json: the known settings plus the keys
+// this version does not know, untouched.
+func marshalSettings(s Settings, unknown map[string]json.RawMessage) ([]byte, error) {
+	if len(unknown) == 0 {
+		return json.MarshalIndent(s, "", "  ")
+	}
+	encoded, err := json.Marshal(s)
+	if err != nil {
+		return nil, err
+	}
+	merged := map[string]json.RawMessage{}
+	if err := json.Unmarshal(encoded, &merged); err != nil {
+		return nil, err
+	}
+	known := settingsKnownKeys()
+	for key, value := range unknown {
+		if !known[key] {
+			merged[key] = value
+		}
+	}
+	return json.MarshalIndent(merged, "", "  ")
+}
+
+// writeSettingsFile replaces settings.json with the given settings.
+func writeSettingsFile(s Settings, unknown map[string]json.RawMessage) error {
 	// Ensure the config directory exists
 	if err := os.MkdirAll(configDir, 0750); err != nil {
 		return err
 	}
-
-	// Marshal the settings struct to JSON
-	data, err := json.MarshalIndent(settings, "", "  ")
+	data, err := marshalSettings(s, unknown)
 	if err != nil {
 		return err
 	}
+	return writeFileDurably(filepath.Join(configDir, settingsFile), data, 0600)
+}
 
-	// Write the file
-	return os.WriteFile(filepath.Join(configDir, settingsFile), data, 0600)
+// writeFileDurably replaces path with data so that a reader, or the next
+// start after a crash or a kill in the middle, finds either the old content
+// or the new one, never a part of it: the data goes to a temporary file in
+// the same directory, is flushed to disk, and is then renamed over path.
+func writeFileDurably(path string, data []byte, perm os.FileMode) (err error) {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer func() {
+		if err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if _, err = tmp.Write(data); err != nil {
+		return err
+	}
+	if err = tmp.Chmod(perm); err != nil {
+		return err
+	}
+	if err = tmp.Sync(); err != nil {
+		return err
+	}
+	if err = tmp.Close(); err != nil {
+		return err
+	}
+	if err = os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	// Make the rename itself durable. Not every file system can flush a
+	// directory; the content is safe either way.
+	if d, openErr := os.Open(dir); openErr == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
 }
 
 // loadSettings loads the settings from settings.json, creating it with defaults if it doesn't exist or is corrupt.
@@ -145,6 +361,8 @@ func loadSettings() {
 	// ENABLE_AUTO_CUSTOM_FIELDS=true switches custom field suggestions on,
 	// whatever the saved setting says.
 	customFieldsFromEnv := parseBoolEnv("ENABLE_AUTO_CUSTOM_FIELDS")
+
+	settingsUnknownKeys = nil
 
 	// Define default settings
 	loadDefaultSettings := func() {
@@ -172,11 +390,42 @@ func loadSettings() {
 		return
 	}
 
-	// File exists, so unmarshal it
-	if err := json.Unmarshal(data, &settings); err != nil {
+	// File exists, so unmarshal it. Into a fresh value: a file that fails
+	// half-way must not leave a mix of its content and what was there before.
+	var loaded Settings
+	if err := json.Unmarshal(data, &loaded); err != nil {
+		// Keep what was there: the next save would otherwise overwrite the
+		// only copy of settings someone may want to repair by hand.
+		backupPath := settingsPath + ".invalid"
+		if backupErr := os.WriteFile(backupPath, data, 0600); backupErr != nil {
+			log.Warnf("Could not keep a copy of the unreadable settings file: %v", backupErr)
+		} else {
+			log.Warnf("The unreadable settings file was copied to %s", backupPath)
+		}
 		log.Warnf("Failed to parse settings file, please check its format. Loading default settings. Error: %v", err)
 		loadDefaultSettings()
 		return
+	}
+	settings = loaded
+
+	// Remember the keys this version does not know, to write them back.
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err == nil {
+		known := settingsKnownKeys()
+		for key := range raw {
+			if known[key] {
+				delete(raw, key)
+			}
+		}
+		if len(raw) > 0 {
+			keys := make([]string, 0, len(raw))
+			for key := range raw {
+				keys = append(keys, key)
+			}
+			sort.Strings(keys)
+			log.Warnf("settings.json has settings this version does not know (%s); they are kept as they are", strings.Join(keys, ", "))
+			settingsUnknownKeys = raw
+		}
 	}
 
 	// A file without the list (or with null) must still answer [] to the web

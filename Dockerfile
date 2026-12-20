@@ -1,4 +1,33 @@
-# Define top-level build arguments
+# Define top-level build arguments. They are stamped into the binary (shown at
+# startup, in GET /api/version and on the Settings page) and into the image
+# labels. The repository is not part of the build context, so the build
+# cannot find them out by itself; pass them in:
+#
+#   docker build \
+#     --build-arg VERSION="$(git describe --tags --always --dirty)" \
+#     --build-arg COMMIT="$(git rev-parse --short=12 HEAD)" \
+#     --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+#     -t paperless-gpt .
+#
+# With docker compose, give the service these build args:
+#
+#   services:
+#     paperless-gpt:
+#       build:
+#         context: ./paperless-gpt
+#         args:
+#           VERSION: ${VERSION:-docker-local}
+#           COMMIT: ${COMMIT:-unknown}
+#           BUILD_DATE: ${BUILD_DATE:-unknown}
+#
+# and set the variables when building:
+#
+#   VERSION="$(git -C paperless-gpt describe --tags --always --dirty)" \
+#   COMMIT="$(git -C paperless-gpt rev-parse --short=12 HEAD)" \
+#   BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+#   docker compose build paperless-gpt
+#
+# Values must not contain single quotes.
 ARG VERSION=docker-dev
 ARG COMMIT=unknown
 ARG BUILD_DATE=unknown
@@ -67,15 +96,12 @@ ARG VERSION
 ARG COMMIT
 ARG BUILD_DATE
 
-# Update version information
-RUN sed -i \
-    -e "s/devVersion/${VERSION}/" \
-    -e "s/devBuildDate/${BUILD_DATE}/" \
-    -e "s/devCommit/${COMMIT}/" \
-    version.go
-
-# Build the binary using caching for both go modules and build cache
-RUN CGO_ENABLED=1 GOMAXPROCS=$(nproc) go build -tags musl -o paperless-gpt .
+# Build the binary with the version information stamped in. The linker sets
+# the variables of version.go, so any value works (a branch name with a
+# slash, a date with colons) and no source file is rewritten.
+RUN CGO_ENABLED=1 GOMAXPROCS=$(nproc) go build -tags musl \
+    -ldflags "-X 'main.version=${VERSION}' -X 'main.commit=${COMMIT}' -X 'main.buildDate=${BUILD_DATE}'" \
+    -o paperless-gpt .
 
 # Stage 3: Fetch the Claude Code CLI. Personal-account mode (LLM mode "personal"
 # in the settings UI) drives it with `claude -p`, so calls use a Claude
@@ -158,8 +184,31 @@ COPY default_prompts/ /app/default_prompts/
 RUN chmod 0555 /app/paperless-gpt /app/entrypoint.sh \
     && chmod -R a-w /app/default_prompts
 
+# The account the service runs as by default (PUID/PGID 10001), with a home
+# directory, and the directories that hold its state. They exist in the image
+# so that
+#   - the container also works when it is started directly as 10001:10001
+#     (docker run --user, Kubernetes runAsUser), where the entrypoint has no
+#     root phase and can create nothing under the root-owned /app;
+#   - a new named volume mounted on one of them starts out owned by 10001;
+#   - the Claude Code CLI finds a passwd entry and a writable home.
+# Mount volumes on /app/config, /app/db, /app/prompts and /app/claude to keep
+# the state. /tmp is world-writable (mode 1777) in the base image.
+RUN addgroup -S -g 10001 paperless-gpt \
+    && adduser -S -D -H -u 10001 -G paperless-gpt -h /home/paperless-gpt -s /sbin/nologin paperless-gpt \
+    && mkdir -p /app/config /app/db /app/prompts /app/claude /home/paperless-gpt \
+    && chown 10001:10001 /app/config /app/db /app/prompts /app/claude /home/paperless-gpt \
+    && chmod 0750 /app/config /app/db /app/prompts /app/claude /home/paperless-gpt
+
 # Expose the port the app runs on
 EXPOSE 8080
+
+# The binary probes its own server (GET /api/version on the address from
+# LISTEN_INTERFACE), so the image needs no curl or wget. The start period
+# covers the calls to paperless-ngx made before the server listens, each of
+# which may wait up to 30 seconds when paperless-ngx is not reachable.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=180s --retries=3 \
+    CMD ["/app/paperless-gpt", "healthcheck"]
 
 # Set the entrypoint
 ENTRYPOINT ["./entrypoint.sh"]

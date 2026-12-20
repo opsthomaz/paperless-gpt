@@ -118,55 +118,36 @@ func (app *App) getSettingsHandler(c *gin.Context) {
 	// Refresh the cache when settings are requested
 	go refreshCustomFieldsCache(context.Background(), app.Client)
 
-	settingsMutex.RLock()
-	defer settingsMutex.RUnlock()
-	customFieldsCacheMu.RLock()
-	defer customFieldsCacheMu.RUnlock()
+	// Copy first, answer afterwards: no lock is held while the response is
+	// written to a client that may be slow to read it.
+	current := currentSettings()
+	fields := cachedCustomFields()
 
 	// Create a response that includes both settings and custom fields
 	response := gin.H{
-		"settings":      settings,
-		"custom_fields": customFieldsCache,
+		"settings":      current,
+		"custom_fields": fields,
 	}
 	c.JSON(http.StatusOK, response)
 }
 
 // updateSettingsHandler handles the POST /api/settings endpoint
 func (app *App) updateSettingsHandler(c *gin.Context) {
-	type settingsUpdateRequest struct {
-		CustomFieldsEnable      *bool   `json:"custom_fields_enable"`
-		CustomFieldsSelectedIDs *[]int  `json:"custom_fields_selected_ids"`
-		CustomFieldsWriteMode   *string `json:"custom_fields_write_mode"`
-		TagsAutoCreate          *bool   `json:"tags_auto_create"`
-	}
-
-	// The request is read before the settings are locked: the lock is the
-	// one every document being processed reads the settings under, and a
-	// client that sends its body slowly, or never, would hold it.
-	var update settingsUpdateRequest
+	// The body is read before any lock is taken (see applySettingsUpdate): a
+	// client that stalls in the middle of it holds up nothing but itself.
+	var update settingsUpdate
 	if err := c.ShouldBindJSON(&update); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request payload"})
 		return
 	}
 
-	settingsMutex.Lock()
-	defer settingsMutex.Unlock()
-
-	if update.CustomFieldsEnable != nil {
-		settings.CustomFieldsEnable = *update.CustomFieldsEnable
+	saved, err := applySettingsUpdate(update)
+	var invalid *settingsValidationError
+	if errors.As(err, &invalid) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": invalid.Error()})
+		return
 	}
-	if update.CustomFieldsSelectedIDs != nil {
-		settings.CustomFieldsSelectedIDs = *update.CustomFieldsSelectedIDs
-	}
-	if update.CustomFieldsWriteMode != nil {
-		settings.CustomFieldsWriteMode = *update.CustomFieldsWriteMode
-	}
-	if update.TagsAutoCreate != nil {
-		settings.TagsAutoCreate = *update.TagsAutoCreate
-	}
-
-	// Save the updated settings to file
-	if err := saveSettingsLocked(); err != nil {
+	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save settings"})
 		log.Errorf("Failed to save settings: %v", err)
 		return
@@ -174,7 +155,7 @@ func (app *App) updateSettingsHandler(c *gin.Context) {
 
 	c.JSON(http.StatusOK, gin.H{
 		"message":  "Settings saved successfully",
-		"settings": settings,
+		"settings": saved,
 	})
 }
 

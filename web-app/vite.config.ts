@@ -7,7 +7,9 @@ export default defineConfig({
         proxy: {
             '/api': {
                 target: 'http://localhost:8080', // Ihr Go-Webservice
-                changeOrigin: true,
+                // Keep the browser's Host header: the backend refuses
+                // state-changing requests whose Origin names another host.
+                changeOrigin: false,
                 // rewrite: (path) => path.replace(/^\/api/, ''), // Entfernen Sie '/api' aus dem Pfad
             },
         },
