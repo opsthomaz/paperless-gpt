@@ -376,6 +376,27 @@ func TestFitContentIntoPrompt_TruncatesOnCharacterBoundariesAndSaysSo(t *testing
 	require.Error(t, err)
 }
 
+// Wherever the cut falls, a letter is never separated from its accent.
+func TestTruncateContentWithNotice_NeverSplitsALetterFromItsAccent(t *testing.T) {
+	prevLimit := tokenLimit
+	tokenLimit = 1000 // any limit: availableTokens is passed directly
+	t.Cleanup(func() { tokenLimit = prevLimit })
+
+	accented := strings.Repeat("a\u0303", 4000) // every letter carries a combining tilde
+	for _, prefix := range []string{"", "x", "xy", "xyz"} {
+		content := prefix + accented
+		for available := 30; available < 60; available++ {
+			fitted, truncated, err := truncateContentWithNotice(content, available)
+			require.NoError(t, err)
+			require.True(t, truncated)
+			kept := strings.TrimPrefix(strings.TrimSuffix(fitted, contentTruncationNotice), prefix)
+			require.NotEmpty(t, kept)
+			assert.Zero(t, utf8.RuneCountInString(kept)%2, "prefix %q, %d tokens: the text ends with a letter whose accent was cut off", prefix, available)
+			assert.True(t, strings.HasSuffix(kept, "\u0303"))
+		}
+	}
+}
+
 func TestTrimToCharacterBoundary(t *testing.T) {
 	content := "ac\u0327a\u0303o fim"
 	assert.Equal(t, "a", trimToCharacterBoundary("ac", content), "the accent of c is past the cut: c goes too")
