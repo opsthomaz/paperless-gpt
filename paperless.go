@@ -1397,12 +1397,14 @@ func (client *PaperlessClient) UpdateDocuments(ctx context.Context, documents []
 		// PRESERVE_EXISTING_METADATA is enabled.
 		if document.SuggestedDocumentType != "" && !strings.EqualFold(strings.TrimSpace(document.SuggestedDocumentType), originalDoc.DocumentTypeName) &&
 			!(preserveExistingMetadata && originalDoc.DocumentTypeName != "") {
-			originalFields["document_type"] = originalDoc.DocumentTypeName
-			if _, docTypeID, exists := lookupNamedID("Document type", availableDocumentTypes, document.SuggestedDocumentType); exists {
-				updatedFields["document_type"] = docTypeID
+			if docTypeID, err := client.documentTypeIDFor(ctx, availableDocumentTypes, &originalDoc, document.SuggestedDocumentType); err != nil {
+				// Same as for a correspondent: apply the other changes and
+				// flag the document instead of failing the update.
+				log.Warnf("Document %d: could not use document type %q, applying the other changes without it: %v", documentID, document.SuggestedDocumentType, err)
+				partialDroppedFields = append(partialDroppedFields, "document_type")
 			} else {
-				// Unlike correspondents, we don't create new document types - only use existing ones
-				log.Warnf("Document type '%s' not found in available types, skipping for document %d", document.SuggestedDocumentType, documentID)
+				originalFields["document_type"] = originalDoc.DocumentTypeName
+				updatedFields["document_type"] = docTypeID
 			}
 		}
 
@@ -2429,6 +2431,77 @@ func (client *PaperlessClient) GetAllCorrespondents(ctx context.Context) (map[st
 	}
 
 	return correspondentIDMapping, nil
+}
+
+// documentTypeIDFor resolves a suggested document type to its id. Like a
+// correspondent, a type that paperless-ngx does not have yet is created.
+func (client *PaperlessClient) documentTypeIDFor(ctx context.Context, available map[string]int, doc *Document, name string) (int, error) {
+	if _, id, exists := lookupNamedID("Document type", available, name); exists {
+		return id, nil
+	}
+	objPerms := client.getPermissionsOrWarn(ctx, doc, "Document type %s: Failed to get permissions", name)
+	return client.CreateOrGetDocumentType(ctx, strings.TrimSpace(name), objPerms)
+}
+
+// CreateOrGetDocumentType creates a new document type, or returns the existing
+// one when paperless-ngx already has that name (names are unique regardless of
+// case).
+func (client *PaperlessClient) CreateOrGetDocumentType(ctx context.Context, name string, objPerms *ObjPermissions) (int, error) {
+	documentTypes, err := client.GetAllDocumentTypes(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("error fetching document types: %w", err)
+	}
+
+	for _, documentType := range documentTypes {
+		if strings.EqualFold(documentType.Name, name) {
+			log.Infof("Using existing document type with name %s and ID %d", documentType.Name, documentType.ID)
+			return documentType.ID, nil
+		}
+	}
+
+	// Same shape as a new correspondent: an unset owner is left out, so
+	// paperless-ngx makes the request user the owner.
+	newDocumentType := struct {
+		Name              string          `json:"name"`
+		MatchingAlgorithm int             `json:"matching_algorithm"`
+		Match             string          `json:"match"`
+		IsInsensitive     bool            `json:"is_insensitive"`
+		Owner             *int            `json:"owner,omitempty"`
+		SetPermissions    *SetPermissions `json:"set_permissions,omitempty"`
+	}{
+		Name:              name,
+		MatchingAlgorithm: 1,
+		Match:             "",
+		IsInsensitive:     true,
+	}
+	if objPerms != nil {
+		newDocumentType.Owner = objPerms.Owner
+		newDocumentType.SetPermissions = objPerms.SetPermissions
+	}
+	jsonData, err := json.Marshal(newDocumentType)
+	if err != nil {
+		return 0, err
+	}
+
+	resp, err := client.Do(ctx, "POST", "api/document_types/", bytes.NewBuffer(jsonData))
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusCreated {
+		bodyBytes, _ := io.ReadAll(resp.Body)
+		return 0, fmt.Errorf("error creating document type: %d, %s", resp.StatusCode, string(bodyBytes))
+	}
+
+	var createdDocumentType struct {
+		ID int `json:"id"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&createdDocumentType); err != nil {
+		return 0, err
+	}
+
+	return createdDocumentType.ID, nil
 }
 
 // GetAllDocumentTypes retrieves all document types from the Paperless-NGX API
