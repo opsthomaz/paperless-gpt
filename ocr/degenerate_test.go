@@ -45,11 +45,13 @@ func TestDegenerateOCRReason(t *testing.T) {
 		{name: "short page that is mostly symbol noise", text: "Subtotal | -0-0-0-.0000-++++*+*+*+-|-|+*+*+**++ | 12", want: DegenerateReasonNoise},
 		{name: "commentary outweighs the transcription", text: "Page 2", commentaryChars: 120, want: DegenerateReasonCommentary},
 		{name: "nothing but commentary", text: "", commentaryChars: 80, want: DegenerateReasonCommentary},
+		// A thinking model that spent its whole budget on reasoning: no text,
+		// stopped at the cap. That is a cut-off answer, not a blank page.
+		{name: "empty text at the token cap is a cut-off answer", text: "", limitHit: true, want: DegenerateReasonTokenLimit},
 		{name: "description of the picture instead of its text", text: "The image shows a scanned letter with a company logo in the top left corner and several paragraphs of text.", commentaryChars: 90, want: DegenerateReasonCommentary},
 
 		// Legitimate output that must pass.
 		{name: "empty page", text: ""},
-		{name: "empty text at the token cap stays a blank page", text: "", limitHit: true},
 		{name: "ordinary letter", text: "Dear Jane Doe,\n\nThank you for your payment of 120.00 to Acme.\n\nSincerely,\nJohn Doe"},
 		{name: "long numeric statement with distinct rows", text: syntheticStatement(120)},
 		{name: "form with many identical empty rows", text: "Mileage log\n\n| Date | From | To | Miles |\n| --- | --- | --- | --- |\n" + strings.Repeat("|  |  |  |  |\n", 60)},
@@ -119,7 +121,7 @@ func TestSanitizeOCRTextStripsBracketedCommentary(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			text, commentary := sanitizeOCRTextWithCommentary(tc.input)
+			text, commentary := sanitizeOCRTextWithCommentary(tc.input, true)
 			assert.Equal(t, tc.expected, text)
 			assert.Equal(t, tc.wantCommentary, commentary > 0)
 			// The sanitizer runs again on stored text; it must be stable.
@@ -172,7 +174,7 @@ func TestDescriptiveCommentaryOnlyCountsWhenItOpensThePage(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			text, commentary := sanitizeOCRTextWithCommentary(tc.input)
+			text, commentary := sanitizeOCRTextWithCommentary(tc.input, true)
 			reason, detail := degenerateOCRReason(text, commentary, false)
 			assert.Equal(t, tc.want, reason, detail)
 			if tc.want == "" {
@@ -358,7 +360,7 @@ func TestProcessImage_RegeneratesDegenerateOutput(t *testing.T) {
 		{name: "a single attempt is enough when regeneration is disabled", answers: []*llms.ContentChoice{said(remark)}, retries: "0", wantNoText: true, wantCalls: 1},
 		{name: "a remark next to a scrap of text is not", answers: []*llms.ContentChoice{said(remark + "\nPage 2")}, wantCalls: 2},
 		{name: "a remark after an attempt that produced text is not", answers: []*llms.ContentChoice{loop, said(remark)}, wantCalls: 2},
-		{name: "a remark that was cut off at the token limit is not", answers: []*llms.ContentChoice{{Content: remark, StopReason: "length"}}, wantCalls: 2},
+		{name: "a remark that was cut off at the token limit is not", answers: []*llms.ContentChoice{{Content: remark, StopReason: "length"}}, wantReason: DegenerateReasonTokenLimit, wantCalls: 2},
 		{name: "a remark before an empty table cut off at the token limit is not", answers: []*llms.ContentChoice{said(remark), {Content: "| | |\n|---|---|", StopReason: "length"}}, wantReason: DegenerateReasonTokenLimit, wantCalls: 2},
 		{name: "a remark before symbol noise is not", answers: []*llms.ContentChoice{said(remark), said(strings.Repeat("*+#*+%&", 40))}, wantReason: DegenerateReasonNoise, wantCalls: 2},
 		{name: "a description of the picture is not", answers: []*llms.ContentChoice{said("The image shows a blank sheet of paper with a slight shadow along the left edge.")}, wantCalls: 2},

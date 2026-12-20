@@ -4,7 +4,6 @@ import (
 	"paperless-gpt/internal/textsanitize"
 	"regexp"
 	"strings"
-	"unicode"
 )
 
 var (
@@ -32,16 +31,28 @@ var (
 )
 
 func sanitizeOCRText(content string) string {
-	cleaned, _ := sanitizeOCRTextWithCommentary(content)
+	cleaned, _ := sanitizeOCRTextWithCommentary(content, true)
 	return cleaned
 }
 
 // sanitizeOCRTextWithCommentary is sanitizeOCRText plus the number of letters
 // and digits that were model commentary rather than transcription, which the
 // degenerate-output check needs (see degenerateOCRReason).
-func sanitizeOCRTextWithCommentary(content string) (string, int) {
-	cleaned := textsanitize.StripReasoning(content)
-	cleaned = stripMarkdownCodeFences(cleaned)
+//
+// stripReasoning removes in-band reasoning (<think> ... </think>). It must be
+// false for a provider that returns its reasoning apart from the answer: the
+// stripper cannot tell a reasoning block from a transcribed page that prints
+// those tags, and deletes the page text around them.
+func sanitizeOCRTextWithCommentary(content string, stripReasoning bool) (string, int) {
+	cleaned := content
+	if stripReasoning {
+		cleaned = textsanitize.StripReasoning(cleaned)
+	}
+	// A model that ignores "no code block" wraps the whole page in one fence,
+	// sometimes after a chatty opening line. Only that one wrapping fence is
+	// removed: a fence inside the page is text printed on it.
+	cleaned = stripOCRChattyPrefixes(cleaned)
+	cleaned = textsanitize.StripCodeFences(cleaned)
 	cleaned = stripModelControlTokens(cleaned)
 	cleaned = convertOCRHTML(cleaned)
 	cleaned = stripOCRFailureBoilerplate(cleaned)
@@ -50,38 +61,30 @@ func sanitizeOCRTextWithCommentary(content string) (string, int) {
 	return strings.TrimSpace(cleaned), commentaryChars
 }
 
+// MinPageTextChars is the number of letters and digits below which a page's
+// OCR result counts as short. A short result is never a failure by itself: a
+// blank page, a photo or a page with only a page number is short. It is the
+// cue to look at the page again (see the page handling in the main package).
+const MinPageTextChars = 12
+
+// CountLettersAndDigits returns the number of letters and digits in text.
+func CountLettersAndDigits(text string) int {
+	return countLettersAndDigits(text)
+}
+
+// IsShortPageText reports whether a page's OCR text has fewer than
+// MinPageTextChars letters and digits.
+func IsShortPageText(text string) bool {
+	return countLettersAndDigits(text) < MinPageTextChars
+}
+
 // IsMeaningfulOCRText rejects empty or boilerplate-only OCR responses before they poison the queue.
 func IsMeaningfulOCRText(content string) bool {
 	cleaned := sanitizeOCRText(content)
 	if cleaned == "" {
 		return false
 	}
-
-	alphaNumericCount := 0
-	for _, r := range cleaned {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			alphaNumericCount++
-		}
-	}
-
-	return alphaNumericCount >= 12
-}
-
-func stripMarkdownCodeFences(content string) string {
-	if content == "" {
-		return ""
-	}
-
-	lines := strings.Split(content, "\n")
-	filtered := make([]string, 0, len(lines))
-	for _, line := range lines {
-		if strings.HasPrefix(strings.TrimSpace(line), "```") {
-			continue
-		}
-		filtered = append(filtered, line)
-	}
-
-	return strings.Join(filtered, "\n")
+	return !IsShortPageText(cleaned)
 }
 
 // stripModelControlTokens removes leaked special tokens. Each token becomes a

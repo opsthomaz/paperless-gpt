@@ -13,6 +13,7 @@ import (
 	"os"
 	"paperless-gpt/internal/anthropicllm"
 	"paperless-gpt/internal/claudecode"
+	"paperless-gpt/internal/llmerrors"
 	"paperless-gpt/internal/openrouterzdr"
 	"strconv"
 	"strings"
@@ -133,18 +134,12 @@ func (p *LLMProvider) ProcessImage(ctx context.Context, imageContent []byte, pag
 
 	if isPDF {
 		logger.WithField("pdf_size", len(imageContent)).Debug("Processing PDF content")
-	} else {
-		// Log image dimensions for image content
-		img, _, err := image.Decode(bytes.NewReader(imageContent))
-		if err != nil {
-			logger.WithError(err).Error("Failed to decode image")
-			return nil, fmt.Errorf("error decoding image: %w", err)
+	} else if logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+		// The dimensions are only logged, so the header is enough: decoding
+		// the whole page would cost tens of megabytes per call.
+		if cfg, _, err := image.DecodeConfig(bytes.NewReader(imageContent)); err == nil {
+			logger.WithFields(logrus.Fields{"width": cfg.Width, "height": cfg.Height}).Debug("Image dimensions")
 		}
-		bounds := img.Bounds()
-		logger.WithFields(logrus.Fields{
-			"width":  bounds.Dx(),
-			"height": bounds.Dy(),
-		}).Debug("Image dimensions")
 	}
 
 	prompt := effectiveOCRPrompt(p.model, p.prompt)
@@ -238,6 +233,15 @@ func (p *LLMProvider) ProcessImage(ctx context.Context, imageContent []byte, pag
 		if err != nil {
 			return nil, err
 		}
+		if len(completion.Choices) == 0 {
+			return nil, fmt.Errorf("error getting response from LLM: the answer has no content")
+		}
+		// A provider that reports a refusal as a stop reason instead of an
+		// error: whatever text came with it is not the page.
+		if stopReason := completion.Choices[0].StopReason; isRefusalStopReason(stopReason) {
+			logger.WithField("stop_reason", stopReason).Warn("Vision model declined to transcribe this page")
+			return nil, fmt.Errorf("vision model stopped with %q: %w", stopReason, llmerrors.ErrRefused)
+		}
 		result, reason, detail := p.resultFromCompletion(completion, logger)
 		if reason == "" {
 			logger.WithField("content_length", len(result.Text)).WithFields(generationInfoLogFields(completion.Choices[0].GenerationInfo)).Info("Successfully processed image")
@@ -271,11 +275,16 @@ func (p *LLMProvider) generateWithTransientRetry(ctx context.Context, parts []ll
 		if genErr == nil {
 			return completion, nil
 		}
-		msg := genErr.Error()
-		transient := strings.Contains(msg, "status code: 429") || strings.Contains(msg, "status code: 5")
-		if !transient || attempt >= maxRetries {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if !isTransientLLMError(genErr) {
 			logger.WithError(genErr).Error("Failed to get response from vision model")
 			return nil, fmt.Errorf("error getting response from LLM: %w", genErr)
+		}
+		if attempt >= maxRetries {
+			logger.WithError(genErr).Errorf("Vision model still failing after %d retries", maxRetries)
+			return nil, asTransient(fmt.Errorf("error getting response from LLM after %d retries: %w", maxRetries, genErr))
 		}
 		backoff := time.Duration(1<<uint(attempt)) * time.Second
 		if backoff <= 0 || backoff > backoffMax {
@@ -285,7 +294,7 @@ func (p *LLMProvider) generateWithTransientRetry(ctx context.Context, parts []ll
 		}
 		backoff = retryAfterDelay(genErr, backoff)
 		if backoff > maxProviderRetryDelay {
-			return nil, fmt.Errorf("provider retry delay %s exceeds limit", backoff)
+			return nil, asTransient(fmt.Errorf("provider retry delay %s exceeds limit: %w", backoff, genErr))
 		}
 		logger.WithError(genErr).Warnf("Transient vision model error, retrying in %s (attempt %d/%d)", backoff, attempt+1, maxRetries)
 		select {
@@ -296,12 +305,61 @@ func (p *LLMProvider) generateWithTransientRetry(ctx context.Context, parts []ll
 	}
 }
 
+// isTransientLLMError reports whether a failed request is worth repeating
+// after a wait. Providers that classify their errors (see llmerrors) decide:
+// a transient error is retried, a truncated or refused answer and an account
+// problem never are. For the others the message is matched as before: the
+// langchaingo clients put the HTTP status into the text.
+func isTransientLLMError(err error) bool {
+	switch {
+	case errors.Is(err, llmerrors.ErrTransient):
+		return true
+	case errors.Is(err, llmerrors.ErrAccount), errors.Is(err, llmerrors.ErrTruncated), errors.Is(err, llmerrors.ErrRefused):
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "status code: 429") || strings.Contains(msg, "status code: 5")
+}
+
+// asTransient marks an error as llmerrors.ErrTransient unless it already is,
+// so the caller of a provider that does not classify its errors still learns
+// that the failure says nothing about the page.
+func asTransient(err error) error {
+	if errors.Is(err, llmerrors.ErrTransient) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", llmerrors.ErrTransient, err)
+}
+
+// isRefusalStopReason reports whether a provider's stop reason means the
+// request was declined ("refusal", "content_filter", "SAFETY", ...).
+func isRefusalStopReason(stopReason string) bool {
+	switch strings.ReplaceAll(strings.ToLower(strings.TrimSpace(stopReason)), "_", "") {
+	case "refusal", "contentfilter", "safety", "recitation", "prohibitedcontent", "blocklist":
+		return true
+	}
+	return false
+}
+
+// reasoningInBand reports whether the provider may put its reasoning into the
+// answer text as <think> blocks. The native Anthropic provider and the Claude
+// CLI provider return reasoning apart from the answer, so nothing has to be
+// stripped from their text (and nothing may be: see
+// sanitizeOCRTextWithCommentary).
+func (p *LLMProvider) reasoningInBand() bool {
+	switch strings.ToLower(p.provider) {
+	case "anthropic", "claudecode":
+		return false
+	}
+	return true
+}
+
 // resultFromCompletion turns a model answer into an OCRResult and classifies
 // it: a non-empty reason means the output is degenerate and must not be
 // stored as a successful transcription.
 func (p *LLMProvider) resultFromCompletion(completion *llms.ContentResponse, logger *logrus.Entry) (result *OCRResult, reason, detail string) {
 	choice := completion.Choices[0]
-	text, commentaryChars := sanitizeOCRTextWithCommentary(choice.Content)
+	text, commentaryChars := sanitizeOCRTextWithCommentary(choice.Content, p.reasoningInBand())
 	thinkingContent := ""
 	if choice.GenerationInfo != nil {
 		if rawThinking, ok := choice.GenerationInfo["ThinkingContent"].(string); ok {
