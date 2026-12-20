@@ -33,7 +33,7 @@ ARG COMMIT=unknown
 ARG BUILD_DATE=unknown
 
 # Stage 1: Build Vite frontend
-FROM docker.io/node:24.24.0-alpine3.24@sha256:0a86784c21bbebb1d901d01fcfb06659da580c0d7e81a712d93e4fa2fb3a89f0 AS frontend
+FROM docker.io/node:26.15.1-alpine3.25@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS frontend
 
 # Set the working directory inside the container
 WORKDIR /app
@@ -54,7 +54,7 @@ COPY web-app /app/
 RUN npm run build
 
 # Stage 2: Build the Go binary
-FROM docker.io/golang:1.27.5-alpine3.24@sha256:73ccbb50bd7aee45389a12248d61e76f144a841429551fd6208201b535b09868 AS builder
+FROM docker.io/golang:1.27.5-alpine3.25@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS builder
 
 # Set the working directory inside the container
 WORKDIR /app
@@ -114,7 +114,7 @@ RUN CGO_ENABLED=1 GOMAXPROCS=$(nproc) go build -tags musl \
 # without the CLI: personal-account mode then reports that the CLI is missing,
 # everything else works. Without BuildKit, TARGETARCH is empty and the amd64
 # binary is fetched.
-FROM docker.io/alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS claude-cli
+FROM docker.io/alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS claude-cli
 
 ARG TARGETARCH
 ARG CLAUDE_CODE_VERSION=2.1.353
@@ -132,7 +132,7 @@ RUN mkdir -p /claude-cli \
     fi
 
 # Stage 4: Create a lightweight image with the binary and the CLI
-FROM docker.io/alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+FROM docker.io/alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 
 ARG VERSION
 ARG COMMIT
