@@ -442,7 +442,8 @@ func (app *App) getSuggestedCreatedDate(ctx context.Context, content string, tit
 	// paperless-ngx only accepts YYYY-MM-DD. Models often emit the same
 	// date with dots or slashes, which then fails validation and is dropped.
 	result = normalizeCreatedDate(result)
-	if result == "" {
+	if isNoMatchAnswer(result) {
+		// Empty or "unknown": the model found no date in the document.
 		return "", nil
 	}
 	if _, err := time.Parse("2006-01-02", result); err != nil {
