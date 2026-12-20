@@ -33,12 +33,31 @@ func setLLMGlobals(t *testing.T, provider, model, vProvider, vModel string) {
 	t.Cleanup(func() { llmProvider, llmModel, visionLlmProvider, visionLlmModel = oP, oM, oVP, oVM })
 }
 
+// fakeClaudeOutput is what the stub CLI prints for a call: the session start
+// message without tools, and a result that answers "OK".
+const fakeClaudeOutput = `{"type":"system","subtype":"init","tools":[],"mcp_servers":[],"model":"claude-test"}
+{"type":"result","subtype":"success","is_error":false,"num_turns":1,"stop_reason":"end_turn","result":"OK","usage":{"input_tokens":3,"output_tokens":1}}`
+
 // fakeClaudeBinary installs a stub `claude` executable and points
-// CLAUDE_CODE_BINARY at it. Provider construction only needs it to exist.
+// CLAUDE_CODE_BINARY at it. It answers every call with "OK" and reports a
+// logged-in subscription to the status probes.
 func fakeClaudeBinary(t *testing.T) string {
 	t.Helper()
+	return fakeClaudeScript(t, "cat > /dev/null\ncat <<'STUB_EOF'\n"+fakeClaudeOutput+"\nSTUB_EOF\n")
+}
+
+// fakeClaudeScript installs a stub `claude` whose calls run body (a shell
+// snippet that must consume stdin). The status probes are answered first.
+func fakeClaudeScript(t *testing.T, body string) string {
+	t.Helper()
 	bin := filepath.Join(t.TempDir(), "claude")
-	require.NoError(t, os.WriteFile(bin, []byte("#!/bin/sh\necho '{\"type\":\"result\",\"is_error\":false,\"result\":\"OK\"}'\n"), 0o755))
+	script := `#!/bin/sh
+case "$1" in
+  --version) echo '9.9.9 (Claude Code)'; exit 0;;
+  auth) echo '{"loggedIn":true,"authMethod":"claude.ai"}'; exit 0;;
+esac
+` + body
+	require.NoError(t, os.WriteFile(bin, []byte(script), 0o700))
 	t.Setenv("CLAUDE_CODE_BINARY", bin)
 	return bin
 }
@@ -101,24 +120,35 @@ func TestLLMSettingsRoundTrip(t *testing.T) {
 	setLLMGlobals(t, "anthropic", "claude-opus-4-8", "anthropic", "claude-opus-4-8")
 	t.Chdir(t.TempDir())
 
-	_, ok := loadLLMSettings()
-	assert.False(t, ok, "no file yet")
+	_, found, err := loadLLMSettings()
+	require.NoError(t, err)
+	assert.False(t, found, "no file yet")
 
 	want := LLMSettings{Mode: LLMModePersonal,
 		API:      LLMModeConfig{TextModel: "claude-opus-4-8", VisionModel: "claude-opus-4-8"},
 		Personal: LLMModeConfig{TextModel: "sonnet", VisionModel: "haiku"}}
 	require.NoError(t, saveLLMSettings(want))
-	got, ok := loadLLMSettings()
-	assert.True(t, ok)
+	got, found, err := loadLLMSettings()
+	require.NoError(t, err)
+	assert.True(t, found)
 	assert.Equal(t, want, got)
 
+	// A damaged or invalid file is reported, not taken for "no selection".
 	require.NoError(t, os.WriteFile(filepath.Join(configDir, llmSettingsFile), []byte("{not json"), 0o644))
-	_, ok = loadLLMSettings()
-	assert.False(t, ok, "corrupt file falls back to defaults")
+	_, found, err = loadLLMSettings()
+	assert.True(t, found)
+	require.ErrorContains(t, err, "parsing")
 
 	require.NoError(t, saveLLMSettings(LLMSettings{Mode: "nope"}))
-	_, ok = loadLLMSettings()
-	assert.False(t, ok, "invalid persisted mode is ignored")
+	_, found, err = loadLLMSettings()
+	assert.True(t, found)
+	require.ErrorContains(t, err, "invalid selection")
+
+	// What could be read of an unusable selection is returned with the error.
+	require.NoError(t, saveLLMSettings(LLMSettings{Mode: LLMModePersonal}))
+	got, _, err = loadLLMSettings()
+	require.Error(t, err)
+	assert.Equal(t, LLMModePersonal, got.Mode)
 }
 
 func TestApplyLLMSettings_FailureKeepsRunningProviders(t *testing.T) {

@@ -10,8 +10,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"paperless-gpt/internal/anthropicllm"
-	"paperless-gpt/internal/claudecode"
 	"paperless-gpt/internal/pdfrender"
 	"paperless-gpt/ocr"
 	"paperless-gpt/sanitize"
@@ -1625,7 +1623,7 @@ func buildTextLLM(provider, model string) (llms.Model, error) {
 		// bundled client, which takes the thinking block of current Claude
 		// models for the answer and so returns empty text. The native provider
 		// reads the text blocks, sends no sampling parameters and streams.
-		llm, err := anthropicllm.New(model, os.Getenv("ANTHROPIC_API_KEY"))
+		llm, err := newAnthropicLLM(model, false)
 		if err != nil {
 			return nil, err
 		}
@@ -1635,7 +1633,7 @@ func buildTextLLM(provider, model string) (llms.Model, error) {
 	case "claudecode":
 		// Drives the Claude Code CLI, authenticated with a Claude subscription
 		// instead of an API key. High per-call overhead; see internal/claudecode.
-		return NewRateLimitedLLM(claudecode.NewFromEnv(model), getRateLimitConfig(false)), nil
+		return NewRateLimitedLLM(newClaudeCodeLLM(model, false), getRateLimitConfig(false)), nil
 	default:
 		return nil, fmt.Errorf("unsupported LLM provider: %s (supported: openai, ollama, mistral, googleai, anthropic, claudecode)", provider)
 	}
@@ -1734,7 +1732,7 @@ func buildVisionLLM(provider, model string) (llms.Model, error) {
 		return NewRateLimitedLLM(provider, getRateLimitConfig(true)), nil
 	case "anthropic":
 		// Native Anthropic provider (official SDK); see buildTextLLM.
-		llm, err := anthropicllm.New(model, os.Getenv("ANTHROPIC_API_KEY"))
+		llm, err := newAnthropicLLM(model, true)
 		if err != nil {
 			return nil, err
 		}
@@ -1743,7 +1741,7 @@ func buildVisionLLM(provider, model string) (llms.Model, error) {
 		return NewRateLimitedLLM(llm, getRateLimitConfig(true)), nil
 	case "claudecode":
 		// Drives the Claude Code CLI for vision; see buildTextLLM.
-		return NewRateLimitedLLM(claudecode.NewFromEnv(model), getRateLimitConfig(true)), nil
+		return NewRateLimitedLLM(newClaudeCodeLLM(model, true), getRateLimitConfig(true)), nil
 	default:
 		log.Infoln("Vision LLM not enabled")
 		return nil, nil
