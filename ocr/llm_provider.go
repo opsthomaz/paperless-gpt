@@ -108,6 +108,9 @@ func newLLMProvider(config Config) (*LLMProvider, error) {
 		logger.WithError(err).Error("Failed to create vision LLM client")
 		return nil, fmt.Errorf("error creating vision LLM client: %w", err)
 	}
+	if config.VisionLLMWrap != nil {
+		model = config.VisionLLMWrap(model)
+	}
 
 	logger.Info("Successfully initialized LLM OCR provider")
 	return &LLMProvider{

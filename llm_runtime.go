@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"paperless-gpt/internal/claudecode"
+	"paperless-gpt/internal/llmerrors"
 	"paperless-gpt/ocr"
 
 	"github.com/gin-gonic/gin"
@@ -60,6 +62,10 @@ type resolvedLLM struct {
 	VisionProvider string  `json:"vision_provider"`
 	VisionModel    string  `json:"vision_model"`
 	OCREnabled     bool    `json:"ocr_enabled"`
+	// Error says why the selected mode is not running, when it could not be
+	// started. No LLM calls are made while it is set: the service waits for
+	// the problem to be fixed instead of switching to the other mode.
+	Error string `json:"error,omitempty"`
 }
 
 // llmModelOption is one catalog entry offered in the settings UI.
@@ -151,32 +157,36 @@ func defaultLLMSettings() LLMSettings {
 	return s
 }
 
-// loadLLMSettings reads the persisted settings. The second return value reports
-// whether a valid file was found; when it is false the caller should use
-// defaultLLMSettings().
-func loadLLMSettings() (LLMSettings, bool) {
+// loadLLMSettings reads the persisted settings. It returns found=false with a
+// nil error when there is no settings file (a fresh install: the caller uses
+// defaultLLMSettings()). A file that exists but cannot be read, parsed or
+// validated is an error: the selection someone made is unknown or unusable,
+// and the caller must not guess a mode in its place. In that case the
+// settings are returned as far as they could be read.
+func loadLLMSettings() (s LLMSettings, found bool, err error) {
 	path := filepath.Join(configDir, llmSettingsFile)
 	// #nosec G304 -- path is anchored to the application-owned config directory.
 	data, err := os.ReadFile(path)
 	if err != nil {
-		if !os.IsNotExist(err) {
-			log.Warnf("Failed to read %s: %v. Using environment defaults.", path, err)
+		if os.IsNotExist(err) {
+			return LLMSettings{}, false, nil
 		}
-		return LLMSettings{}, false
+		return LLMSettings{}, true, fmt.Errorf("reading %s: %w", path, err)
 	}
-	var s LLMSettings
 	if err := json.Unmarshal(data, &s); err != nil {
-		log.Warnf("Failed to parse %s: %v. Using environment defaults.", path, err)
-		return LLMSettings{}, false
+		return LLMSettings{}, true, fmt.Errorf("parsing %s: %w", path, err)
 	}
 	if _, err := resolveLLMSettings(s); err != nil {
-		log.Warnf("Ignoring invalid %s: %v. Using environment defaults.", path, err)
-		return LLMSettings{}, false
+		return s, true, fmt.Errorf("%s holds an invalid selection: %w", path, err)
 	}
-	return s, true
+	return s, true, nil
 }
 
 // saveLLMSettings persists s to config/llm-settings.json (no secrets inside).
+// The file is replaced atomically: the new content is written to a temporary
+// file in the same directory, flushed to disk and renamed over the old file,
+// so a crash or a full disk leaves either the old selection or the new one,
+// never a torn file.
 func saveLLMSettings(s LLMSettings) error {
 	if err := os.MkdirAll(configDir, 0750); err != nil {
 		return err
@@ -185,7 +195,45 @@ func saveLLMSettings(s LLMSettings) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(configDir, llmSettingsFile), data, 0600)
+	target := filepath.Join(configDir, llmSettingsFile)
+	tmp, err := os.CreateTemp(configDir, llmSettingsFile+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	// Until the rename succeeded, the temporary file must not stay behind.
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0600); err != nil {
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, target); err != nil {
+		return err
+	}
+	renamed = true
+	// Make the rename itself durable. A failure here cannot be undone and
+	// the new file is in place, so it is only logged.
+	if dir, err := os.Open(configDir); err == nil { // #nosec G304 -- the application's own config directory
+		if err := dir.Sync(); err != nil {
+			log.Debugf("Could not sync %s after saving %s: %v", configDir, llmSettingsFile, err)
+		}
+		_ = dir.Close()
+	}
+	return nil
 }
 
 // resolveLLMSettings maps a mode/model selection to concrete providers and
@@ -293,9 +341,15 @@ func (app *App) buildOCRProviderFor(r resolvedLLM) (ocr.Provider, error) {
 		log.Warn("OCR provider is set to LLM, but no vision provider is configured for this mode. OCR is disabled.")
 		return nil, nil
 	}
+	if _, err := loadLLMRequestSettings(true); err != nil {
+		return nil, err
+	}
 	cfg := base
 	cfg.VisionLLMProvider = r.VisionProvider
 	cfg.VisionLLMModel = r.VisionModel
+	// Rate limit and OCR request settings for the vision model. Page-level
+	// retries stay in the OCR code.
+	cfg.VisionLLMWrap = wrapVisionLLMForOCR
 	provider, err := ocr.NewProvider(cfg)
 	if err != nil {
 		return nil, err
@@ -306,10 +360,20 @@ func (app *App) buildOCRProviderFor(r resolvedLLM) (ocr.Provider, error) {
 	return provider, nil
 }
 
+// errLLMSettingsNotSaved is returned when a selection could not be written to
+// disk. It was then not applied either.
+var errLLMSettingsNotSaved = errors.New("saving the selection failed, nothing was changed")
+
+// llmApplyMu serialises switching the selection, so the saved file and the
+// running providers always belong to the same selection even when two
+// requests switch at the same time. It is never held during an LLM call.
+var llmApplyMu sync.Mutex
+
 // applyLLMSettings validates s, builds the new classification LLM and OCR
-// provider, and only then swaps them in atomically — a failure leaves the
-// running providers untouched. With persist=true the selection is written to
-// disk so it survives restarts.
+// provider, and only then swaps them in. With persist=true the selection is
+// written to disk first, so it survives restarts. Any failure, including a
+// failed save, leaves the running providers, the selection in memory and the
+// file as they were.
 func (app *App) applyLLMSettings(s LLMSettings, persist bool) (resolvedLLM, error) {
 	r, err := resolveLLMSettings(s)
 	if err != nil {
@@ -331,6 +395,16 @@ func (app *App) applyLLMSettings(s LLMSettings, persist bool) (resolvedLLM, erro
 	}
 	r.OCREnabled = ocrProvider != nil
 
+	llmApplyMu.Lock()
+	defer llmApplyMu.Unlock()
+
+	if persist {
+		if err := saveLLMSettings(s); err != nil {
+			log.Errorf("LLM settings could not be saved, so they were not applied: %v", err)
+			return r, fmt.Errorf("%w: %w", errLLMSettingsNotSaved, err)
+		}
+	}
+
 	app.llmMu.Lock()
 	app.LLM = text
 	app.ocrProvider = ocrProvider
@@ -342,30 +416,122 @@ func (app *App) applyLLMSettings(s LLMSettings, persist bool) (resolvedLLM, erro
 	app.llmActive = r
 	app.llmMu.Unlock()
 
-	if persist {
-		if err := saveLLMSettings(s); err != nil {
-			log.Errorf("LLM settings applied but could not be saved: %v", err)
-			return r, fmt.Errorf("applied, but saving failed: %w", err)
-		}
-	}
 	log.Infof("LLM mode %s active: classification=%s/%s, OCR=%s/%s (ocr_enabled=%t)",
 		r.Mode, r.TextProvider, r.TextModel, r.VisionProvider, r.VisionModel, r.OCREnabled)
 	return r, nil
 }
 
-// initLLMRuntime builds the initial providers at startup from the persisted
-// selection, falling back to the environment defaults when there is none or it
-// cannot be applied (e.g. the CLI is missing from the image).
-func (app *App) initLLMRuntime() {
-	if s, ok := loadLLMSettings(); ok {
-		_, err := app.applyLLMSettings(s, false)
-		if err == nil {
-			return
-		}
-		log.Errorf("Persisted LLM settings could not be applied (%v); falling back to environment defaults", err)
+// unavailableLLM stands in for the classification LLM while the selected mode
+// cannot be started. Every call fails with the reason, as an account or
+// configuration error: retrying cannot help and the failure says nothing
+// about the document.
+type unavailableLLM struct{ err error }
+
+func (u *unavailableLLM) Call(context.Context, string, ...llms.CallOption) (string, error) {
+	return "", u.err
+}
+
+func (u *unavailableLLM) GenerateContent(context.Context, []llms.MessageContent, ...llms.CallOption) (*llms.ContentResponse, error) {
+	return nil, u.err
+}
+
+// ClassifiesErrors keeps the retry wrapper from retrying the failure.
+func (u *unavailableLLM) ClassifiesErrors() bool { return true }
+
+// unavailableOCRProvider is the OCR counterpart of unavailableLLM.
+type unavailableOCRProvider struct{ err error }
+
+func (u *unavailableOCRProvider) ProcessImage(context.Context, []byte, int) (*ocr.OCRResult, error) {
+	return nil, u.err
+}
+
+// holdLLM keeps the selection s without starting its providers, because they
+// could not be started (cause). The service stays in the selected mode: it
+// makes no LLM calls at all until the problem is fixed or someone saves
+// another selection. It never switches to the other mode on its own, which
+// for a selection of the personal account would mean spending API credits
+// nobody agreed to.
+func (app *App) holdLLM(s LLMSettings, cause error) {
+	r, _ := resolveLLMSettings(s)
+	if r.Mode == "" {
+		r.Mode = s.Mode
 	}
-	if _, err := app.applyLLMSettings(defaultLLMSettings(), false); err != nil {
-		log.Fatalf("Failed to create LLM client: %v", err)
+	r.OCREnabled = false
+	r.Error = cause.Error()
+
+	blocked := fmt.Errorf("%w: the selected AI provider could not be started (%v); "+
+		"no LLM calls are made until this is fixed or a selection is saved in the settings",
+		llmerrors.ErrAccount, cause)
+
+	app.llmMu.Lock()
+	app.LLM = &unavailableLLM{err: blocked}
+	if app.ocrConfigBase.Provider == "llm" {
+		app.ocrProvider = &unavailableOCRProvider{err: blocked}
+		app.ocrProviderLabel = ocrProviderLabelFor(r.VisionProvider, r.VisionModel)
+	}
+	app.llmSettings = s
+	app.llmActive = r
+	app.llmMu.Unlock()
+
+	log.Errorf("The selected AI provider (mode %q) could not be started: %v. The service makes no LLM calls "+
+		"and does not switch to another mode on its own. Fix the problem and restart, or save a selection in the settings.",
+		r.Mode, cause)
+}
+
+// initLLMRuntime builds the initial providers at startup. A saved selection
+// is applied as it is. When it cannot be applied (the CLI is missing, a key
+// is missing, the file is damaged) the service holds that selection without
+// making LLM calls; it does not fall back to the environment defaults. Only
+// when no selection was ever saved do the environment defaults apply.
+func (app *App) initLLMRuntime() {
+	if err := validateLLMEnvironment(); err != nil {
+		log.Fatalf("Invalid LLM configuration: %v", err)
+	}
+
+	saved, found, loadErr := loadLLMSettings()
+	switch {
+	case loadErr != nil:
+		// What was selected is unknown or unusable. Keep what could be read.
+		// When not even the mode could, the settings form starts from the
+		// environment defaults, and the error says that nothing is running.
+		if saved.Mode != LLMModeAPI && saved.Mode != LLMModePersonal {
+			saved = defaultLLMSettings()
+			loadErr = fmt.Errorf("%w; which mode had been selected is unknown", loadErr)
+		}
+		app.holdLLM(saved, loadErr)
+	case found:
+		if _, err := app.applyLLMSettings(saved, false); err != nil {
+			app.holdLLM(saved, err)
+		}
+	default:
+		defaults := defaultLLMSettings()
+		if _, err := app.applyLLMSettings(defaults, false); err != nil {
+			if defaults.Mode == LLMModePersonal {
+				// The environment selects the personal account; it must
+				// not turn into anything else either.
+				app.holdLLM(defaults, err)
+				break
+			}
+			log.Fatalf("Failed to create LLM client: %v", err)
+		}
+	}
+	app.warnIfPersonalModeNotReady()
+}
+
+// warnIfPersonalModeNotReady logs, at startup, when the personal account is
+// selected but the CLI has no usable login. Calls would fail one by one with
+// the same reason; this says it once, up front. The mode stays selected.
+func (app *App) warnIfPersonalModeNotReady() {
+	_, active := app.currentLLMState()
+	if active.Mode != LLMModePersonal || active.Error != "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	status := personalLLMStatus(ctx, true)
+	if status.CLIFound && !status.LoggedIn {
+		log.Errorf("AI provider mode \"personal\" is selected but the Claude Code CLI is not logged in: %s "+
+			"LLM calls will fail until it is; the service does not switch to API credits on its own.", status.Detail)
 	}
 }
 
@@ -428,24 +594,55 @@ func apiLLMStatus() llmAPIStatus {
 
 // personalStatusCache throttles the CLI probes (`claude --version`,
 // `claude auth status`) that back the settings page; each spawns a process.
+// mu guards the fields and is held only to read or write them. probe lets one
+// probe run at a time, so a slow CLI makes later requests wait for that one
+// probe instead of starting more processes.
 var personalStatusCache struct {
-	mu   sync.Mutex
-	at   time.Time
-	val  llmPersonalStatus
-	last bool
+	mu    sync.Mutex
+	probe sync.Mutex
+	at    time.Time
+	val   llmPersonalStatus
+	last  bool
 }
 
 // personalStatusTTL is how long a CLI probe result is reused before re-probing.
 const personalStatusTTL = 30 * time.Second
 
-// personalLLMStatus probes the Claude Code CLI and reports whether personal mode
-// can work: binary present, version, and login state. Results are cached for
-// personalStatusTTL unless refresh is true.
-func personalLLMStatus(ctx context.Context, refresh bool) llmPersonalStatus {
+// cachedPersonalStatus returns the cached probe result while it is fresh.
+func cachedPersonalStatus() (llmPersonalStatus, bool) {
 	personalStatusCache.mu.Lock()
 	defer personalStatusCache.mu.Unlock()
-	if !refresh && personalStatusCache.last && time.Since(personalStatusCache.at) < personalStatusTTL {
-		return personalStatusCache.val
+	if personalStatusCache.last && time.Since(personalStatusCache.at) < personalStatusTTL {
+		return personalStatusCache.val, true
+	}
+	return llmPersonalStatus{}, false
+}
+
+// invalidatePersonalStatus drops the cached probe result.
+func invalidatePersonalStatus() {
+	personalStatusCache.mu.Lock()
+	personalStatusCache.last = false
+	personalStatusCache.mu.Unlock()
+}
+
+// personalLLMStatus probes the Claude Code CLI and reports whether personal mode
+// can work: binary present, version, and login state. Results are cached for
+// personalStatusTTL unless refresh is true. A probe that was cut short by its
+// context is returned but not cached.
+func personalLLMStatus(ctx context.Context, refresh bool) llmPersonalStatus {
+	if !refresh {
+		if st, ok := cachedPersonalStatus(); ok {
+			return st
+		}
+	}
+
+	personalStatusCache.probe.Lock()
+	defer personalStatusCache.probe.Unlock()
+	if !refresh {
+		// Another request may have probed while this one waited.
+		if st, ok := cachedPersonalStatus(); ok {
+			return st
+		}
 	}
 
 	st := llmPersonalStatus{CheckedAt: time.Now()}
@@ -475,9 +672,16 @@ func personalLLMStatus(ctx context.Context, refresh bool) llmPersonalStatus {
 			}
 		}
 	}
+	if ctx.Err() != nil {
+		// The request went away in mid-probe; what it found is not a
+		// finding about the CLI.
+		return st
+	}
+	personalStatusCache.mu.Lock()
 	personalStatusCache.val = st
 	personalStatusCache.at = time.Now()
 	personalStatusCache.last = true
+	personalStatusCache.mu.Unlock()
 	return st
 }
 
@@ -501,8 +705,9 @@ func (app *App) getLLMSettingsHandler(c *gin.Context) {
 }
 
 // updateLLMSettingsHandler handles PUT /api/llm-settings. The body is a full
-// LLMSettings object. Providers are built before the swap, so an error means
-// nothing changed.
+// LLMSettings object. Providers are built and the selection is saved before
+// the swap, so an error means nothing changed: not the running providers, not
+// the selection in memory and not the file.
 func (app *App) updateLLMSettingsHandler(c *gin.Context) {
 	var s LLMSettings
 	if err := c.ShouldBindJSON(&s); err != nil {
@@ -511,13 +716,15 @@ func (app *App) updateLLMSettingsHandler(c *gin.Context) {
 	}
 	active, err := app.applyLLMSettings(s, true)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		status := http.StatusBadRequest
+		if errors.Is(err, errLLMSettingsNotSaved) {
+			status = http.StatusInternalServerError
+		}
+		c.JSON(status, gin.H{"error": err.Error()})
 		return
 	}
 	// The login state may matter more now; drop the cache so the next GET re-probes.
-	personalStatusCache.mu.Lock()
-	personalStatusCache.last = false
-	personalStatusCache.mu.Unlock()
+	invalidatePersonalStatus()
 
 	label := "API credits"
 	if active.Mode == LLMModePersonal {
@@ -530,10 +737,21 @@ func (app *App) updateLLMSettingsHandler(c *gin.Context) {
 	})
 }
 
+// llmConnectionTest lets one connection test run at a time. A test uses the
+// same resources as the pipeline (for the personal account, one of the few
+// CLI process slots), so tests that pile up behind a stuck one must not be
+// able to take them all.
+var llmConnectionTest sync.Mutex
+
+// llmConnectionTestTimeout bounds one connection test.
+const llmConnectionTestTimeout = 3 * time.Minute
+
 // testLLMSettingsHandler handles POST /api/llm-settings/test. It builds a
 // throwaway classification LLM for the requested mode/model and sends one tiny
 // prompt, so a mode can be verified (credentials, model name, CLI login) before
-// it is applied. The running configuration is not touched.
+// it is applied. The running configuration is not touched and no lock of the
+// pipeline is held: documents keep being processed while a test runs, even a
+// stuck one. A second test while one is running is refused.
 func (app *App) testLLMSettingsHandler(c *gin.Context) {
 	var body struct {
 		Mode  LLMMode `json:"mode"`
@@ -567,7 +785,13 @@ func (app *App) testLLMSettingsHandler(c *gin.Context) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Minute)
+	if !llmConnectionTest.TryLock() {
+		c.JSON(http.StatusTooManyRequests, gin.H{"ok": false, "error": "A connection test is already running. Wait for it to finish."})
+		return
+	}
+	defer llmConnectionTest.Unlock()
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), llmConnectionTestTimeout)
 	defer cancel()
 	start := time.Now()
 	reply, err := llms.GenerateFromSinglePrompt(ctx, llm, "Connection test from paperless-gpt. Reply with exactly the single word: OK")

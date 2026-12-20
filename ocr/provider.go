@@ -7,6 +7,7 @@ import (
 
 	"github.com/gardar/ocrchestra/pkg/hocr"
 	"github.com/sirupsen/logrus"
+	"github.com/tmc/langchaingo/llms"
 )
 
 var log = logrus.New()
@@ -77,6 +78,11 @@ type Config struct {
 	VisionLLMHost     string // Optional host override for Ollama vision/OCR traffic
 	VisionLLMThink    *bool
 	VisionLLMPrompt   string
+	// VisionLLMWrap, when set, receives the vision model the LLM OCR provider
+	// built, and the provider uses what it returns. The application uses it
+	// to put the VISION_LLM_REQUESTS_PER_MINUTE rate limit in front of the
+	// model and to apply the vision request settings.
+	VisionLLMWrap func(llms.Model) llms.Model
 
 	// Azure Document Intelligence settings
 	AzureEndpoint            string

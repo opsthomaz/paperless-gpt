@@ -95,7 +95,7 @@ func TestGetLLMSettingsHandler(t *testing.T) {
 	assert.NotContains(t, rec.Body.String(), "sk-ant-test", "the key itself is never sent")
 	personal := status["personal"].(map[string]any)
 	assert.Equal(t, true, personal["cli_found"])
-	assert.Equal(t, false, personal["logged_in"])
+	assert.Equal(t, true, personal["logged_in"], "the stub CLI reports a login")
 }
 
 func TestUpdateLLMSettingsHandler_SwitchesAndPersists(t *testing.T) {
@@ -116,7 +116,8 @@ func TestUpdateLLMSettingsHandler_SwitchesAndPersists(t *testing.T) {
 	assert.NotSame(t, before, app.getLLM(), "the running LLM was swapped")
 	assert.Equal(t, "llm (claudecode/haiku)", app.getOCRProviderLabel(), "run records name the new OCR provider")
 
-	saved, ok := loadLLMSettings()
+	saved, ok, err := loadLLMSettings()
+	require.NoError(t, err)
 	require.True(t, ok, "the selection is persisted")
 	assert.Equal(t, requested, saved)
 	assert.FileExists(t, filepath.Join(configDir, llmSettingsFile))

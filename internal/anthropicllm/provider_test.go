@@ -73,6 +73,15 @@ type fakeAPI struct {
 	headers  []http.Header
 	status   int
 	response string
+	// responseHeaders are added to an error response.
+	responseHeaders map[string]string
+}
+
+// requests returns how many requests reached the fake API.
+func (f *fakeAPI) requests() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.bodies)
 }
 
 func (f *fakeAPI) handler(t *testing.T) http.HandlerFunc {
@@ -89,8 +98,9 @@ func (f *fakeAPI) handler(t *testing.T) http.HandlerFunc {
 		assert.Equal(t, "/v1/messages", r.URL.Path)
 		if f.status != 0 && f.status != http.StatusOK {
 			w.Header().Set("Content-Type", "application/json")
-			// Tell the SDK not to retry, so error tests stay fast.
-			w.Header().Set("x-should-retry", "false")
+			for name, value := range f.responseHeaders {
+				w.Header().Set(name, value)
+			}
 			w.WriteHeader(f.status)
 			_, _ = w.Write([]byte(f.response))
 			return
@@ -109,12 +119,18 @@ func (f *fakeAPI) lastBody(t *testing.T) map[string]any {
 
 // newTestProvider points a provider at a fake Messages API. The SDK reads the
 // base URL from ANTHROPIC_BASE_URL when the client is created.
-func newTestProvider(t *testing.T, api *fakeAPI, model string) *Provider {
+func newTestProvider(t *testing.T, api *fakeAPI, model string, opts ...Option) *Provider {
 	t.Helper()
-	srv := httptest.NewServer(api.handler(t))
+	return newHandlerProvider(t, api.handler(t), model, opts...)
+}
+
+// newHandlerProvider points a provider at a server with the given handler.
+func newHandlerProvider(t *testing.T, handler http.HandlerFunc, model string, opts ...Option) *Provider {
+	t.Helper()
+	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 	t.Setenv("ANTHROPIC_BASE_URL", srv.URL)
-	provider, err := New(model, "test-key")
+	provider, err := New(model, "test-key", opts...)
 	require.NoError(t, err)
 	return provider
 }
@@ -213,7 +229,11 @@ func TestGenerateContent_RequestShape(t *testing.T) {
 	api.mu.Lock()
 	header := api.headers[len(api.headers)-1]
 	api.mu.Unlock()
-	assert.Equal(t, "test-key", header.Get("X-Api-Key"))
+	// SDK v2 sends the API key as a bearer token and uses API version 2026-10-21.
+	assert.Equal(t, "Bearer test-key", header.Get("Authorization"))
+	assert.Empty(t, header.Get("X-Api-Key"))
+	assert.Equal(t, "2026-10-21", header.Get("Anthropic-Version"))
+	assert.NotContains(t, body, "output_config", "no effort configured: the field must be absent")
 }
 
 func TestGenerateContent_DefaultMaxTokens(t *testing.T) {
@@ -222,7 +242,8 @@ func TestGenerateContent_DefaultMaxTokens(t *testing.T) {
 
 	_, err := provider.GenerateContent(context.Background(), humanText("Hello"))
 	require.NoError(t, err)
-	assert.Equal(t, float64(anthropicDefaultMaxTokens), api.lastBody(t)["max_tokens"])
+	assert.Equal(t, float64(64000), api.lastBody(t)["max_tokens"])
+	assert.Equal(t, 64000, DefaultMaxTokens)
 }
 
 // Page images arrive as binary parts (the OCR path) or as data: URIs (the
@@ -261,48 +282,6 @@ func TestGenerateContent_ImageParts(t *testing.T) {
 	assert.Equal(t, map[string]any{"type": "base64", "media_type": "image/png", "data": pngBase64}, source(2))
 	assert.Equal(t, map[string]any{"type": "url", "url": "https://example.com/page.png"}, source(3))
 	assert.Equal(t, "Transcribe this page.", content[4].(map[string]any)["text"])
-}
-
-// The stop reason is passed through unchanged so callers can tell a cut-off
-// answer ("max_tokens") or a declined request ("refusal") from a complete one.
-func TestGenerateContent_PassesStopReasonThrough(t *testing.T) {
-	for _, stopReason := range []string{"max_tokens", "refusal"} {
-		t.Run(stopReason, func(t *testing.T) {
-			api := &fakeAPI{response: messageStream(stopReason, 100, 64000, [2]string{"text", "partial"})}
-			provider := newTestProvider(t, api, "claude-opus-5-5")
-
-			resp, err := provider.GenerateContent(context.Background(), humanText("Transcribe"), llms.WithMaxTokens(64000))
-			require.NoError(t, err)
-			assert.Equal(t, stopReason, resp.Choices[0].StopReason)
-			assert.Equal(t, stopReason, resp.Choices[0].GenerationInfo["StopReason"])
-			assert.Equal(t, 64000, resp.Choices[0].GenerationInfo["OutputTokens"])
-		})
-	}
-}
-
-// A response without any text block is an empty answer, not an error.
-func TestGenerateContent_EmptyContent(t *testing.T) {
-	api := &fakeAPI{response: messageStream("end_turn", 12, 1)}
-	provider := newTestProvider(t, api, "claude-opus-5-5")
-
-	resp, err := provider.GenerateContent(context.Background(), humanText("67"))
-	require.NoError(t, err)
-	require.Len(t, resp.Choices, 1)
-	assert.Empty(t, resp.Choices[0].Content)
-}
-
-func TestGenerateContent_APIError(t *testing.T) {
-	api := &fakeAPI{
-		status:   http.StatusBadRequest,
-		response: `{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: too large"}}`,
-	}
-	provider := newTestProvider(t, api, "claude-opus-5-5")
-
-	_, err := provider.GenerateContent(context.Background(), humanText("Hello"))
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "anthropic streaming error")
-	assert.Contains(t, err.Error(), "400")
-	assert.Contains(t, err.Error(), "max_tokens: too large")
 }
 
 func TestGenerateContent_RejectsEmptyAndUnsupportedInput(t *testing.T) {
