@@ -30,8 +30,8 @@ type testEnv struct {
 	requestCount  int
 	mockResponses map[string]http.HandlerFunc
 	db            *gorm.DB
-	// currentTags answers the tag re-read UpdateDocuments does before it
-	// writes tags (GET /api/documents/<id>/?fields=id,tags), keyed by
+	// currentTags answers the state re-read UpdateDocuments does before it
+	// writes (GET /api/documents/<id>/?fields=id,tags,...), keyed by
 	// document ID. A document without an entry answers 404, which makes
 	// UpdateDocuments fall back to the tags of the snapshot it was given;
 	// that is what tests written against a snapshot expect.
@@ -43,7 +43,7 @@ type testEnv struct {
 // isTagReRead reports whether r is the tag re-read of UpdateDocuments and,
 // if so, for which document.
 func isTagReRead(r *http.Request) (documentID int, ok bool) {
-	if r.Method != http.MethodGet || r.URL.Query().Get("fields") != "id,tags" {
+	if r.Method != http.MethodGet || !strings.HasPrefix(r.URL.Query().Get("fields"), "id,tags") {
 		return 0, false
 	}
 	if _, err := fmt.Sscanf(r.URL.Path, "/api/documents/%d/", &documentID); err != nil {

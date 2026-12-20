@@ -262,6 +262,12 @@ type DocumentSuggestion struct {
 	AddTags                []string                `json:"add_tags,omitempty"`
 	CustomFieldsWriteMode  string                  `json:"custom_fields_write_mode,omitempty"`
 	CustomFieldsEnable     bool                    `json:"custom_fields_enable"`
+	// FailedFields lists the fields for which the model gave no usable
+	// answer (its output was cut off, it declined, or the text was not a
+	// value for the field), each as "<field>: <reason>". Such a field has no
+	// suggestion. UpdateDocuments reports them like fields paperless-ngx
+	// rejected, so automatic processing flags the document for review.
+	FailedFields []string `json:"failed_fields,omitempty"`
 }
 
 type Correspondent struct {
