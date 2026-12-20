@@ -184,6 +184,13 @@ type App struct {
 }
 
 func main() {
+	// "paperless-gpt healthcheck" asks the running server whether it answers
+	// and exits 0 or 1. The container image uses it as its HEALTHCHECK, so the
+	// image needs no HTTP client of its own.
+	if len(os.Args) > 1 && os.Args[1] == healthcheckCommand {
+		os.Exit(runHealthcheck(os.Stdout, listenInterface))
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -742,7 +749,9 @@ func serveHTTP(ctx context.Context, stop func(), app *App, router http.Handler, 
 	startWorkerPool(app, numWorkers)
 	startSuggestionWorkerPool(app, suggestionWorkerCount())
 
-	if err := runHTTPServer(ctx, stop, router, listenInterface, backgroundDone); err != nil {
+	err := runHTTPServer(ctx, stop, router, listenInterface, backgroundDone)
+	closeDatabase(app.Database)
+	if err != nil {
 		log.Fatalf("%v", err)
 	}
 }
@@ -766,12 +775,20 @@ func runHTTPServer(
 	}()
 
 	var unexpectedServerErr error
+	shutdownDeadline := time.Now().Add(shutdownTimeout())
 	select {
 	case <-ctx.Done():
-		log.Infoln("Shutdown signal received")
-		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 30*time.Second)
+		// The background pipeline was cancelled by the same signal and is
+		// winding down while the server drains.
+		budget := shutdownTimeout()
+		shutdownDeadline = time.Now().Add(budget)
+		log.Infof("Shutdown signal received; stopping within %s", budget)
+		// New requests are refused at once. Requests in flight get most of
+		// the budget to finish; what is still running then is cut off, which
+		// cancels its context.
+		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), budget*3/4)
 		if err := server.Shutdown(shutdownCtx); err != nil {
-			log.Errorf("Graceful HTTP shutdown failed: %v", err)
+			log.Warnf("Requests still running after %s were cut off: %v", budget*3/4, err)
 			_ = server.Close()
 		}
 		cancelShutdown()
@@ -782,14 +799,56 @@ func runHTTPServer(
 		stop()
 	}
 
+	backgroundWait := time.Until(shutdownDeadline)
+	if backgroundWait < time.Second {
+		backgroundWait = time.Second
+	}
 	select {
 	case <-backgroundDone:
 		log.Infoln("Background tasks stopped")
-	case <-time.After(30 * time.Second):
+	case <-time.After(backgroundWait):
 		log.Warn("Timed out waiting for background tasks to stop")
 	}
 
 	return unexpectedServerErr
+}
+
+// defaultShutdownTimeout fits inside the ten seconds a container runtime
+// waits by default between SIGTERM and SIGKILL.
+const defaultShutdownTimeout = 8 * time.Second
+
+// shutdownTimeout is how long the process takes at most to stop after a
+// shutdown signal (SHUTDOWN_TIMEOUT). Raise it together with the container's
+// stop timeout to give requests in flight longer to finish.
+func shutdownTimeout() time.Duration {
+	raw := strings.TrimSpace(os.Getenv("SHUTDOWN_TIMEOUT"))
+	if raw == "" {
+		return defaultShutdownTimeout
+	}
+	timeout, err := time.ParseDuration(raw)
+	if err != nil || timeout <= 0 {
+		// Reported at startup by the configuration check.
+		return defaultShutdownTimeout
+	}
+	return timeout
+}
+
+// closeDatabase closes the history database so that everything written is
+// on disk before the process ends.
+func closeDatabase(database *gorm.DB) {
+	if database == nil {
+		return
+	}
+	sqlDB, err := database.DB()
+	if err != nil {
+		log.Warnf("Could not close the database: %v", err)
+		return
+	}
+	if err := sqlDB.Close(); err != nil {
+		log.Warnf("Could not close the database: %v", err)
+		return
+	}
+	log.Infoln("Database closed")
 }
 
 // newHTTPServer sets the timeouts that keep a slow or silent client from
