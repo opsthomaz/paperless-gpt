@@ -613,6 +613,7 @@ func main() {
 
 		// Local db actions
 		api.GET("/modifications", app.getModificationHistoryHandler)
+		api.GET("/modifications/:id", app.getModificationHandler)
 		api.POST("/undo-modification/:id", app.undoModificationHandler)
 		api.POST("/analyze-documents", app.analyzeDocumentsHandler)
 

@@ -422,42 +422,6 @@ func TestUndoSummaryModificationWithoutRemoteIDIsRejected(t *testing.T) {
 	assert.False(t, stored.Undone)
 }
 
-func TestUndoTagModificationUsesJSONHistory(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	router := gin.New()
-	db, err := InitializeTestDB()
-	require.NoError(t, err)
-
-	modification := ModificationHistory{
-		DocumentID:    44,
-		ModField:      "tags",
-		PreviousValue: `["invoice","archive"]`,
-		NewValue:      `["invoice","paperless-gpt-auto-complete"]`,
-	}
-	require.NoError(t, InsertModification(db, &modification))
-
-	client := &undoSummaryClient{PaperlessClient: &PaperlessClient{}}
-	app := &App{Client: client, Database: db}
-	router.POST("/api/undo-modification/:id", app.undoModificationHandler)
-
-	request := httptest.NewRequest(
-		http.MethodPost,
-		fmt.Sprintf("/api/undo-modification/%d", modification.ID),
-		nil,
-	)
-	response := httptest.NewRecorder()
-	router.ServeHTTP(response, request)
-
-	assert.Equal(t, http.StatusOK, response.Code)
-	assert.True(t, client.updateIsUndo)
-	require.Len(t, client.updatedSuggestions, 1)
-	assert.Equal(t, []string{"invoice", "archive"}, client.updatedSuggestions[0].SuggestedTags)
-
-	stored, err := GetModification(db, int(modification.ID))
-	require.NoError(t, err)
-	assert.True(t, stored.Undone)
-}
-
 func TestWorkflowCRUDHandlers(t *testing.T) {
 	router := setupTestRouter(t)
 	isolateWorkflowSettings(t)

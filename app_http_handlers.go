@@ -18,6 +18,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/tmc/langchaingo/llms"
+	"gorm.io/gorm"
 )
 
 // getPromptsHandler handles the GET /api/prompts endpoint
@@ -1042,13 +1043,16 @@ func (app *App) getModificationHistoryHandler(c *gin.Context) {
 		pageSize = ps
 	}
 
-	// Get paginated modifications and total count
-	modifications, total, err := GetPaginatedModifications(app.Database, page, pageSize)
+	// The list carries the start of long values only: a document text can
+	// be megabytes, and a page of them was loaded and sent whole before.
+	// GET /api/modifications/:id returns one entry in full.
+	modifications, total, err := listModifications(app.Database, page, pageSize)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to retrieve modification history"})
 		log.Errorf("Failed to retrieve modification history: %v", err)
 		return
 	}
+	annotateUndoability(c.Request.Context(), app.Database, app.namedCatalog(), modifications)
 
 	totalPages := (int(total) + pageSize - 1) / pageSize
 
@@ -1061,95 +1065,49 @@ func (app *App) getModificationHistoryHandler(c *gin.Context) {
 	})
 }
 
-// errAmbiguousLegacyTags is returned when a history row written in the legacy
-// Go %v format cannot be mapped back to existing tags unambiguously.
-var errAmbiguousLegacyTags = errors.New("legacy tag history entry cannot be mapped to existing tags")
-
-// parseTagHistoryValue decodes tag lists stored in ModificationHistory.
-//
-// New rows are JSON (e.g. ["a","b"]) and decode exactly. Rows written before
-// the #842 fix used Go fmt.Sprintf("%v") syntax, e.g. "[Inbox Boîte de
-// réception]". That format joins names with spaces, so a name that itself
-// contains spaces cannot be split back reliably by whitespace alone — and undo
-// replaces the document's tags with the result, so a wrong split would remove
-// the real tag and, with CREATE_NEW_TAGS, create fragments like "Boîte" and
-// "de". Legacy rows are therefore resolved against knownTags: the tokens are
-// matched greedily, longest existing tag name first. If any part of the row
-// cannot be matched, errAmbiguousLegacyTags is returned and the caller refuses
-// the undo rather than guessing.
-func parseTagHistoryValue(s string, knownTags map[string]int) ([]string, error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return []string{}, nil
-	}
-	var tags []string
-	if err := json.Unmarshal([]byte(s), &tags); err == nil {
-		if tags == nil {
-			return []string{}, nil
-		}
-		return tags, nil
-	}
-	inner := s
-	if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
-		inner = strings.TrimSpace(s[1 : len(s)-1])
-	}
-	if inner == "" {
-		return []string{}, nil
-	}
-	return resolveLegacyTagTokens(strings.Fields(inner), knownTags)
-}
-
-// resolveLegacyTagTokens reassembles space-separated tokens into existing tag
-// names, preferring the longest match at each position. It returns the stored
-// spelling of each tag, or errAmbiguousLegacyTags if a token cannot be covered.
-func resolveLegacyTagTokens(tokens []string, knownTags map[string]int) ([]string, error) {
-	var names []string
-	for i := 0; i < len(tokens); {
-		matched := false
-		for j := len(tokens); j > i; j-- {
-			candidate := strings.Join(tokens[i:j], " ")
-			if storedName, _, ok := lookupTagID(knownTags, candidate); ok {
-				names = append(names, storedName)
-				i = j
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			return nil, fmt.Errorf("%w: no existing tag matches %q", errAmbiguousLegacyTags, tokens[i])
-		}
-	}
-	return names, nil
-}
-
-func (app *App) undoModificationHandler(c *gin.Context) {
-	id := c.Param("id")
-	modID, err := strconv.Atoi(id)
-	if err != nil {
+// modificationFromParam loads the history entry named by the :id parameter,
+// answering the request itself when there is none.
+func (app *App) modificationFromParam(c *gin.Context) (*ModificationHistory, bool) {
+	modID, err := strconv.Atoi(c.Param("id"))
+	if err != nil || modID <= 0 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid modification ID"})
-		log.Errorf("Invalid modification ID: %v", err)
-		return
+		return nil, false
 	}
-	if modID < 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid modification ID"})
-		log.Errorf("Invalid modification ID: %v", modID)
-		return
-	}
-
 	modification, err := GetModification(app.Database, modID)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "No such modification"})
+		return nil, false
+	}
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to retrieve modification"})
 		log.Errorf("Failed to retrieve modification: %v", err)
+		return nil, false
+	}
+	return modification, true
+}
+
+// getModificationHandler handles GET /api/modifications/:id: one history
+// entry with its values in full, which is how the text a document had
+// before an OCR run is read back.
+func (app *App) getModificationHandler(c *gin.Context) {
+	modification, ok := app.modificationFromParam(c)
+	if !ok {
+		return
+	}
+	c.JSON(http.StatusOK, modification)
+}
+
+func (app *App) undoModificationHandler(c *gin.Context) {
+	modification, ok := app.modificationFromParam(c)
+	if !ok {
 		return
 	}
 
 	if modification.Undone {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Modification has already been undone"})
-		log.Errorf("Modification has already been undone: %v", id)
 		return
 	}
 
-	// Ok, we're actually doing the update:
 	ctx := c.Request.Context()
 
 	if modification.ModField == "summary" {
@@ -1162,62 +1120,29 @@ func (app *App) undoModificationHandler(c *gin.Context) {
 		return
 	}
 
-	// Make the document suggestions for UpdateDocuments
-	var suggestion DocumentSuggestion
-	suggestion.ID = modification.DocumentID
-	suggestion.OriginalDocument, err = app.Client.GetDocument(ctx, modification.DocumentID)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to retrieve original document"})
-		log.Errorf("Failed to retrieve original document: %v", err)
+	client := app.namedCatalog()
+	if client == nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Undo needs a paperless-ngx connection"})
 		return
 	}
-	switch modification.ModField {
-	case "title":
-		suggestion.SuggestedTitle = modification.PreviousValue
-	case "tags":
-		knownTags, err := app.Client.GetAllTags(ctx)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch tags"})
-			log.Errorf("Failed to fetch tags for undo: %v", err)
-			return
+	result, err := undoModification(ctx, client, app.Database, modification)
+	if err != nil {
+		blocked, conflict, message := isUndoRefusal(err)
+		switch {
+		case blocked:
+			c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "This entry cannot be undone: " + message, "reason": message})
+			log.Warnf("Refusing undo of modification %d: %s", modification.ID, message)
+		case conflict:
+			c.JSON(http.StatusConflict, gin.H{"error": "Not undone: " + message, "reason": message})
+			log.Warnf("Refusing undo of modification %d: %s", modification.ID, message)
+		default:
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to undo the modification: " + err.Error()})
+			log.Errorf("Failed to undo modification %d: %v", modification.ID, err)
 		}
-		tags, err := parseTagHistoryValue(modification.PreviousValue, knownTags)
-		if errors.Is(err, errAmbiguousLegacyTags) {
-			c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "This history entry was recorded in an older format and its tags cannot be restored reliably. Please restore the tags manually in paperless-ngx."})
-			log.Warnf("Refusing tag undo for modification %d: %v", modification.ID, err)
-			return
-		}
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to unmarshal previous tags"})
-			log.Errorf("Failed to unmarshal previous tags: %v", err)
-			return
-		}
-		suggestion.SuggestedTags = tags
-	case "content":
-		suggestion.SuggestedContent = modification.PreviousValue
-	default:
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid modification field"})
-		log.Errorf("Invalid modification field: %v", modification.ModField)
 		return
 	}
 
-	// Update the document
-	err = app.Client.UpdateDocuments(ctx, []DocumentSuggestion{suggestion}, app.Database, true)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update document"})
-		log.Errorf("Failed to update document: %v", err)
-		return
-	}
-
-	// Successful, so set modification as undone
-	err = SetModificationUndone(app.Database, modification)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to mark modification as undone"})
-		return
-	}
-
-	// Else all was ok
-	c.Status(http.StatusOK)
+	c.JSON(http.StatusOK, gin.H{"status": "undone", "skipped_trigger_tags": result.SkippedTriggerTags})
 }
 
 func (app *App) undoSummaryModification(ctx context.Context, modification *ModificationHistory) error {
