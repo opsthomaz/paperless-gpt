@@ -409,11 +409,15 @@ func cleanEntityName(raw string) (name string, verdict answerVerdict, reason str
 }
 
 // cleanSuggestedTitle validates an LLM answer that is meant to be a document
-// title: one line, of a plausible length, and not a refusal.
+// title: one line, of a plausible length, and not a refusal. Text that is not
+// a title is invalid: every document has a title to find, so that is a
+// failure and not a "none".
 func cleanSuggestedTitle(raw string) (title string, verdict answerVerdict, reason string) {
 	text := unwrapAnswer(raw)
-	if text == "" {
-		return "", answerInvalid, "empty answer"
+	if isNoMatchAnswer(text) {
+		// An empty answer or a bare "Unknown" is the model having no title
+		// to offer. The document keeps the title it has.
+		return "", answerNoMatch, "the model offered no title"
 	}
 	if strings.ContainsAny(text, "\n\r") {
 		return "", answerInvalid, "answer has more than one line"
@@ -421,7 +425,7 @@ func cleanSuggestedTitle(raw string) (title string, verdict answerVerdict, reaso
 	if utf8.RuneCountInString(text) > maxSuggestedTitleLength {
 		return "", answerInvalid, "answer is too long to be a title"
 	}
-	if isNoMatchAnswer(text) || looksLikeTitleRefusal(text) {
+	if looksLikeTitleRefusal(text) {
 		return "", answerInvalid, "the model answered that it could not produce a title"
 	}
 	return text, answerUsable, ""

@@ -195,8 +195,13 @@ func TestCleanSuggestedTitle(t *testing.T) {
 		assert.Equal(t, want, title)
 	}
 
+	for _, raw := range []string{"", "  ", "\"\"", "Unknown", "N/A", "Desconhecido"} {
+		title, verdict, _ := cleanSuggestedTitle(raw)
+		assert.Equal(t, answerNoMatch, verdict, "%q", raw)
+		assert.Empty(t, title)
+	}
+
 	invalid := []string{
-		"", "  ", "Unknown", "N/A", "Desconhecido",
 		"I cannot determine a title for this document.",
 		"I'm sorry, but I can't help with that.",
 		"Desculpe, mas não posso ajudar com isso.",
