@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -65,22 +64,24 @@ func updatePromptsHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid filename or missing .tmpl extension"})
 		return
 	}
-	if containsDotDot(req.Filename) {
+	if containsDotDot(req.Filename) || filepath.Base(req.Filename) != req.Filename || req.Filename == ".tmpl" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid filename: path traversal is not allowed"})
 		return
 	}
 
 	promptPath := filepath.Join("prompts", req.Filename)
 
-	// Validate template content
-	_, err := template.New(req.Filename).Option("missingkey=error").Funcs(promptFuncMap()).Parse(req.Content)
-	if err != nil {
+	// Validate the template: it has to parse, and a test render with sample
+	// data has to stay within the rendering limits. A template that cannot
+	// be rendered would otherwise fail every document it is used for.
+	if err := validatePromptTemplate(req.Filename, req.Content, samplePromptData()); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("Invalid template content: %v", err)})
 		return
 	}
 
-	// Write the updated prompt file
-	err = os.WriteFile(promptPath, []byte(req.Content), 0600)
+	// Write the updated prompt file. The file is replaced in one step, so a
+	// crash while writing cannot leave half a prompt behind.
+	err := writeFileAtomically(promptPath, []byte(req.Content), 0600)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to write prompt file"})
 		log.Errorf("Failed to write prompt file %s: %v", req.Filename, err)
@@ -344,6 +345,10 @@ func (app *App) updateDocumentsHandler(c *gin.Context) {
 	appliedCount := 0
 	failedCount := 0
 	for _, document := range documents {
+		// What is applied here was reviewed by a person, who saw which
+		// fields had no suggestion. Only automatic processing flags a
+		// document for them.
+		document.FailedFields = nil
 		err := app.Client.UpdateDocuments(ctx, []DocumentSuggestion{document}, app.Database, false)
 		var partial *PartialUpdateError
 		switch {
@@ -1259,18 +1264,20 @@ func (app *App) analyzeDocumentsHandler(c *gin.Context) {
 		return
 	}
 
-	var promptBuffer bytes.Buffer
-	err = tmpl.Execute(&promptBuffer, map[string]interface{}{
+	finalPrompt, err := renderPrompt(tmpl, map[string]interface{}{
 		"Documents": documents,
 		"Language":  getLikelyLanguage(),
 	})
+	if errors.Is(err, errPromptRenderLimit) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("Invalid prompt template: %v", err)})
+		log.Warnf("Adhoc analysis template refused: %v", err)
+		return
+	}
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Error executing adhoc analysis template"})
 		log.Errorf("Error executing adhoc analysis template: %v", err)
 		return
 	}
-
-	finalPrompt := promptBuffer.String()
 
 	// Call LLM with the custom prompt and document contexts
 	llmResponse, err := llms.GenerateFromSinglePrompt(ctx, app.getLLM(), finalPrompt)
@@ -1290,6 +1297,29 @@ func getVersionHandler(c *gin.Context) {
 		"commit":    commit,
 		"buildDate": buildDate,
 	})
+}
+
+// writeFileAtomically writes data to a temporary file next to path and
+// renames it over path.
+func writeFileAtomically(path string, data []byte, perm os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName) // #nosec G703 -- tmpName comes from os.CreateTemp; a no-op after the rename
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
 }
 
 // containsDotDot checks if a string contains ".." to prevent path traversal.
