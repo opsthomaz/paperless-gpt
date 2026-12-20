@@ -636,6 +636,9 @@ func newRouter(app *App, persistence []PersistenceIssue, httpSecurity httpSecuri
 		api.GET("/search-documents", app.searchDocumentsHandler)
 		api.GET("/documents/:id/pages/:pageIndex/image", app.getDocumentPageImageHandler)
 		api.POST("/ocr/jobs/:job_id/stop", app.stopOCRJobHandler)
+		api.GET("/ocr/coverage", app.ocrCoverageHandler)
+		api.POST("/ocr/retranscribe", app.retranscribeHandler)
+		api.POST("/documents/:id/ocr/apply", app.applyOCRRunHandler)
 
 		// Endpoint to see if user enabled OCR
 		api.GET("/experimental/ocr", func(c *gin.Context) {
