@@ -8,6 +8,7 @@ import axios from "axios";
 import classNames from "classnames";
 import React, { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
+import { apiErrorMessage } from "../apiError";
 
 interface ConfigEntry {
   name: string;
@@ -123,21 +124,29 @@ const ConfigurationSection: React.FC = () => {
   const [query, setQuery] = useState("");
   const [collapsed, setCollapsed] = useState(true);
 
+  // Loaded each time the section is opened, not once per page: settings
+  // saved in the panels around it (AI provider, OCR defaults) change what is
+  // in effect, and a list fetched earlier would still show the old values.
   useEffect(() => {
+    if (collapsed) return;
     let cancelled = false;
     axios
       .get<ConfigResponse>("./api/config")
       .then((res) => {
-        if (!cancelled) setConfig(res.data);
+        if (cancelled) return;
+        setConfig(res.data);
+        setError(null);
       })
       .catch((err) => {
         console.error("Failed to load configuration:", err);
-        if (!cancelled) setError("Could not load the configuration view.");
+        if (!cancelled) {
+          setError(apiErrorMessage(err, "Could not load the configuration view."));
+        }
       });
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [collapsed]);
 
   const grouped = useMemo(() => {
     if (!config) return [];

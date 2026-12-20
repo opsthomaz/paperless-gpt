@@ -182,6 +182,13 @@ type App struct {
 }
 
 func main() {
+	// "paperless-gpt healthcheck" asks the running server whether it answers
+	// and exits 0 or 1. The container image uses it as its HEALTHCHECK, so the
+	// image needs no HTTP client of its own.
+	if len(os.Args) > 1 && os.Args[1] == healthcheckCommand {
+		os.Exit(runHealthcheck(os.Stdout, listenInterface))
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -190,6 +197,15 @@ func main() {
 
 	// Initialize logrus logger
 	initLogger()
+
+	// Settings that are wrong stop the start here, all listed at once,
+	// instead of being replaced by a default nobody asked for.
+	failOnInvalidStartupConfig()
+	httpSecurity, httpSecurityErr := loadHTTPSecurityConfig()
+	if httpSecurityErr != nil {
+		log.Fatalf("%v", httpSecurityErr)
+	}
+	logHTTPSecurityConfig(httpSecurity)
 
 	// Initialize content sanitization
 	if err := sanitize.Init(); err != nil {
@@ -545,21 +561,39 @@ func main() {
 			}
 			log.Infof("PDF renderer ready after %v", time.Since(start).Round(time.Millisecond))
 		}()
+	} else {
+		// OCR can still be switched on while running, by changing the AI
+		// provider on the Settings page. The limits must hold then too:
+		// left at zero they mean "all pages" and "retry forever".
+		limitOcrPages, ocrMaxRetries = ocrLimitsFromEnv(os.Getenv)
 	}
 
 	// Start Background-Tasks for Auto-Tagging and Auto-OCR (if enabled)
 	backgroundDone := StartBackgroundTasks(ctx, app)
 
+	router := newRouter(app, persistence, httpSecurity)
+	serveHTTP(ctx, stop, app, router, backgroundDone)
+}
+
+// newRouter builds the HTTP router: the protections every request passes
+// through (see http_security.go), the API and the web app. It is a function
+// of its own so that a test can walk every registered route.
+func newRouter(app *App, persistence []PersistenceIssue, httpSecurity httpSecurityConfig) *gin.Engine {
 	// Create a Gin router with the default middleware (logger and recovery),
 	// minus the access log line for successful health probes.
 	router := gin.New()
 	router.Use(gin.LoggerWithConfig(gin.LoggerConfig{Skip: skipAccessLog}), gin.Recovery())
+	// Registered on the router, not on the /api group, so a route added
+	// anywhere later is covered without anyone having to remember it.
+	router.Use(securityHeaders(), enforceAllowedHosts(httpSecurity), rejectCrossSiteRequests(httpSecurity))
 
 	// API routes
 	api := router.Group("/api")
 	// Cap request bodies so abusive callers can't exhaust memory with arbitrarily
 	// large JSON payloads (the JSON endpoints read the body fully).
 	api.Use(limitRequestBody(maxAPIBodyBytes))
+	// Bodies are JSON or nothing: an HTML form on another site cannot send that.
+	api.Use(requireJSONBody())
 	{
 		api.GET("/documents", app.documentsHandler)
 		// http://localhost:8080/api/documents/544
@@ -602,9 +636,6 @@ func main() {
 		api.GET("/search-documents", app.searchDocumentsHandler)
 		api.GET("/documents/:id/pages/:pageIndex/image", app.getDocumentPageImageHandler)
 		api.POST("/ocr/jobs/:job_id/stop", app.stopOCRJobHandler)
-		api.GET("/ocr/coverage", app.ocrCoverageHandler)
-		api.POST("/ocr/retranscribe", app.retranscribeHandler)
-		api.POST("/documents/:id/ocr/apply", app.applyOCRRunHandler)
 
 		// Endpoint to see if user enabled OCR
 		api.GET("/experimental/ocr", func(c *gin.Context) {
@@ -614,17 +645,13 @@ func main() {
 
 		// Local db actions
 		api.GET("/modifications", app.getModificationHistoryHandler)
+		api.GET("/modifications/:id", app.getModificationHandler)
 		api.POST("/undo-modification/:id", app.undoModificationHandler)
 		api.POST("/analyze-documents", app.analyzeDocumentsHandler)
 
 		// Get public Paperless environment (as set in environment variables)
 		api.GET("/paperless-url", func(c *gin.Context) {
-			baseUrl := os.Getenv("PAPERLESS_PUBLIC_URL")
-			if baseUrl == "" {
-				baseUrl = os.Getenv("PAPERLESS_BASE_URL")
-			}
-			baseUrl = strings.TrimRight(baseUrl, "/")
-			c.JSON(http.StatusOK, gin.H{"url": baseUrl})
+			c.JSON(http.StatusOK, gin.H{"url": paperlessLinkBaseURL()})
 		})
 
 		// Get version information
@@ -711,12 +738,19 @@ func main() {
 		})
 	}
 
+	return router
+}
+
+// serveHTTP starts the job workers and serves requests until shutdown.
+func serveHTTP(ctx context.Context, stop func(), app *App, router http.Handler, backgroundDone <-chan struct{}) {
 	// Start OCR worker pool
 	numWorkers := 1 // Number of workers to start
 	startWorkerPool(app, numWorkers)
 	startSuggestionWorkerPool(app, suggestionWorkerCount())
 
-	if err := runHTTPServer(ctx, stop, router, listenInterface, backgroundDone); err != nil {
+	err := runHTTPServer(ctx, stop, router, listenInterface, backgroundDone)
+	closeDatabase(app.Database)
+	if err != nil {
 		log.Fatalf("%v", err)
 	}
 }
@@ -733,23 +767,27 @@ func runHTTPServer(
 	}
 	log.Infoln("Server started on interface", addr)
 
-	server := &http.Server{
-		Addr:              addr,
-		Handler:           handler,
-		ReadHeaderTimeout: 15 * time.Second,
-	}
+	server := newHTTPServer(addr, handler)
 	serverErr := make(chan error, 1)
 	go func() {
 		serverErr <- server.ListenAndServe()
 	}()
 
 	var unexpectedServerErr error
+	shutdownDeadline := time.Now().Add(shutdownTimeout())
 	select {
 	case <-ctx.Done():
-		log.Infoln("Shutdown signal received")
-		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 30*time.Second)
+		// The background pipeline was cancelled by the same signal and is
+		// winding down while the server drains.
+		budget := shutdownTimeout()
+		shutdownDeadline = time.Now().Add(budget)
+		log.Infof("Shutdown signal received; stopping within %s", budget)
+		// New requests are refused at once. Requests in flight get most of
+		// the budget to finish; what is still running then is cut off, which
+		// cancels its context.
+		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), budget*3/4)
 		if err := server.Shutdown(shutdownCtx); err != nil {
-			log.Errorf("Graceful HTTP shutdown failed: %v", err)
+			log.Warnf("Requests still running after %s were cut off: %v", budget*3/4, err)
 			_ = server.Close()
 		}
 		cancelShutdown()
@@ -760,14 +798,83 @@ func runHTTPServer(
 		stop()
 	}
 
+	backgroundWait := time.Until(shutdownDeadline)
+	if backgroundWait < time.Second {
+		backgroundWait = time.Second
+	}
 	select {
 	case <-backgroundDone:
 		log.Infoln("Background tasks stopped")
-	case <-time.After(30 * time.Second):
+	case <-time.After(backgroundWait):
 		log.Warn("Timed out waiting for background tasks to stop")
 	}
 
 	return unexpectedServerErr
+}
+
+// defaultShutdownTimeout fits inside the ten seconds a container runtime
+// waits by default between SIGTERM and SIGKILL.
+const defaultShutdownTimeout = 8 * time.Second
+
+// shutdownTimeout is how long the process takes at most to stop after a
+// shutdown signal (SHUTDOWN_TIMEOUT). Raise it together with the container's
+// stop timeout to give requests in flight longer to finish.
+func shutdownTimeout() time.Duration {
+	raw := strings.TrimSpace(os.Getenv("SHUTDOWN_TIMEOUT"))
+	if raw == "" {
+		return defaultShutdownTimeout
+	}
+	timeout, err := time.ParseDuration(raw)
+	if err != nil || timeout <= 0 {
+		// Reported at startup by the configuration check.
+		return defaultShutdownTimeout
+	}
+	return timeout
+}
+
+// closeDatabase closes the history database so that everything written is
+// on disk before the process ends.
+func closeDatabase(database *gorm.DB) {
+	if database == nil {
+		return
+	}
+	sqlDB, err := database.DB()
+	if err != nil {
+		log.Warnf("Could not close the database: %v", err)
+		return
+	}
+	if err := sqlDB.Close(); err != nil {
+		log.Warnf("Could not close the database: %v", err)
+		return
+	}
+	log.Infoln("Database closed")
+}
+
+// newHTTPServer sets the timeouts that keep a slow or silent client from
+// holding a connection, and a handler waiting for its request body, forever.
+// There is deliberately no WriteTimeout: generating suggestions or OCR for a
+// request can take minutes, and the answer must still be delivered.
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 15 * time.Second,
+		// Covers the request body. Bodies are at most maxAPIBodyBytes of JSON.
+		ReadTimeout: 2 * time.Minute,
+		IdleTimeout: 2 * time.Minute,
+	}
+}
+
+// paperlessLinkBaseURL is the address the web app builds links to documents
+// from: PAPERLESS_PUBLIC_URL when it is set, because the address paperless-gpt
+// itself uses (PAPERLESS_BASE_URL, often a container name) usually means
+// nothing to a browser.
+func paperlessLinkBaseURL() string {
+	baseURL := strings.TrimSpace(os.Getenv("PAPERLESS_PUBLIC_URL"))
+	if baseURL == "" {
+		baseURL = os.Getenv("PAPERLESS_BASE_URL")
+	}
+	return strings.TrimRight(strings.TrimSpace(baseURL), "/")
 }
 
 func printVersion() {
@@ -845,8 +952,17 @@ func (app *App) isOcrEnabled() bool {
 // limitRequestBody rejects request bodies larger than maxBytes: reading past
 // the limit fails, so a handler that decodes the body answers with an error
 // instead of buffering it all.
+//
+// A body that already declares a larger size is refused with 413 before any
+// handler runs. One of unknown size (chunked) is cut off while it is read.
 func limitRequestBody(maxBytes int64) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if c.Request.ContentLength > maxBytes {
+			c.AbortWithStatusJSON(http.StatusRequestEntityTooLarge, gin.H{
+				"error": fmt.Sprintf("Request body too large (limit %d bytes)", maxBytes),
+			})
+			return
+		}
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBytes)
 		c.Next()
 	}
@@ -1003,11 +1119,7 @@ func validateOrDefaultEnvVars() {
 	}
 	ocrFailedTag = failTag
 
-	if val, ok := os.LookupEnv("AUTO_TAG_COMPLETE"); ok {
-		autoTagComplete = val
-	} else {
-		autoTagComplete = "paperless-gpt-auto-complete"
-	}
+	autoTagComplete = resolveAutoTagComplete(os.LookupEnv("AUTO_TAG_COMPLETE"))
 	if autoTagComplete != "" {
 		fmt.Printf("Using %s as auto tag complete\n", autoTagComplete)
 	} else {
@@ -1245,6 +1357,27 @@ func validateOrDefaultEnvVars() {
 	}
 }
 
+// defaultAutoTagComplete is the completion tag when AUTO_TAG_COMPLETE is not
+// set at all.
+const defaultAutoTagComplete = "paperless-gpt-auto-complete"
+
+// resolveAutoTagComplete turns the AUTO_TAG_COMPLETE environment value into
+// the completion tag. Only a variable that is absent gives the default: one
+// that is present and empty switches the tag off and must never fall back to
+// the default. A value of nothing but spaces, or of a pair of quotes (what
+// `docker run --env-file` passes for AUTO_TAG_COMPLETE=""), is empty too,
+// so that no tag named `""` is created.
+func resolveAutoTagComplete(value string, set bool) string {
+	if !set {
+		return defaultAutoTagComplete
+	}
+	value = strings.TrimSpace(value)
+	if value == `""` || value == `''` {
+		return ""
+	}
+	return value
+}
+
 // isSupportedLLMProvider reports whether name is a value LLM_PROVIDER and
 // VISION_LLM_PROVIDER accept. The names are matched as written, in lower case.
 func isSupportedLLMProvider(name string) bool {
@@ -1377,7 +1510,7 @@ func loadTemplates() error {
 				return nil, fmt.Errorf("failed to read default prompt '%s': %w", name, err)
 			}
 			// #nosec G703 -- promptPath joins a fixed template name onto the prompts directory.
-			if err := os.WriteFile(promptPath, defaultContent, 0600); err != nil {
+			if err := writeFileDurably(promptPath, defaultContent, 0600); err != nil {
 				return nil, fmt.Errorf("failed to write prompt '%s': %w", name, err)
 			}
 		}
@@ -1397,7 +1530,7 @@ func loadTemplates() error {
 			if defaultContent, err := os.ReadFile(defaultPromptPath); err == nil && !bytes.Equal(defaultContent, content) {
 				// Same mode as a freshly copied default above.
 				// #nosec G703 -- promptPath joins a fixed template name onto the prompts directory.
-				if err := os.WriteFile(promptPath, defaultContent, 0600); err != nil {
+				if err := writeFileDurably(promptPath, defaultContent, 0600); err != nil {
 					log.Warnf("Prompt '%s' is an outdated default but could not be updated: %v", name, err)
 				} else {
 					log.Infof("Prompt '%s' was an unchanged earlier default; updated it to the current default", name)

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,8 +12,9 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-// A request body over the limit cannot be read to the end, so a handler that
-// decodes JSON answers with an error instead of buffering it all.
+// A request body that declares more than the limit is refused before the
+// handler runs. One of unknown length cannot be read to the end, so a handler
+// that decodes JSON answers with an error instead of buffering it all.
 func TestLimitRequestBody(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
@@ -42,7 +44,15 @@ func TestLimitRequestBody(t *testing.T) {
 	assert.JSONEq(t, `{"length":2}`, small.Body.String())
 
 	large := post(strings.Repeat("x", 200))
-	assert.Equal(t, http.StatusBadRequest, large.Code)
+	assert.Equal(t, http.StatusRequestEntityTooLarge, large.Code)
+
+	// Chunked: no length is declared, the limit applies while reading.
+	chunked := httptest.NewRequest(http.MethodPost, "/api/echo", io.NopCloser(strings.NewReader(`{"value":"`+strings.Repeat("x", 200)+`"}`)))
+	chunked.ContentLength = -1
+	chunked.Header.Set("Content-Type", "application/json")
+	chunkedRec := httptest.NewRecorder()
+	router.ServeHTTP(chunkedRec, chunked)
+	assert.Equal(t, http.StatusBadRequest, chunkedRec.Code)
 
 	// Requests without a body are unaffected.
 	rec := httptest.NewRecorder()

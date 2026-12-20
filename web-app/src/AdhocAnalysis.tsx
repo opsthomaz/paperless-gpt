@@ -1,5 +1,6 @@
-import React, { useState, useEffect } from 'react';
+import React, { useCallback, useState, useEffect } from 'react';
 import axios from 'axios';
+import { apiErrorMessage } from './apiError';
 import { Document } from './DocumentProcessor';
 import DocumentsToProcess from './components/DocumentsToProcess';
 import NoDocuments from './components/NoDocuments';
@@ -14,38 +15,49 @@ const AdhocAnalysis: React.FC = () => {
   const [error, setError] = useState('');
   const [processing, setProcessing] = useState(false);
   const [loading, setLoading] = useState(true);
+  // A failed load is not "no documents": the two must look different.
+  const [loadError, setLoadError] = useState('');
+  const [promptError, setPromptError] = useState('');
 
-  const fetchDocuments = async () => {
+  const fetchDocuments = useCallback(async () => {
     try {
       setLoading(true);
+      setLoadError('');
       const [documentsRes, filterTagRes] = await Promise.all([
         axios.get<Document[]>('./api/documents'),
         axios.get<{ tag: string }>('./api/filter-tag'),
       ]);
-      setDocuments(documentsRes.data || []);
+      const loaded = documentsRes.data || [];
+      setDocuments(loaded);
       setFilterTag(filterTagRes.data.tag);
+      // Documents that left the queue cannot stay selected.
+      const present = new Set(loaded.map((doc) => doc.id));
+      setSelectedDocuments((prev) => prev.filter((id) => present.has(id)));
     } catch (err) {
       console.error(err);
+      setLoadError(apiErrorMessage(err, 'Could not load the documents.'));
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
 
-  const fetchPromptTemplate = async () => {
+  const fetchPromptTemplate = useCallback(async () => {
     try {
+      setPromptError('');
       const res = await axios.get<{[key: string]: string}>('./api/prompts');
       const defaultPrompt = res.data['adhoc-analysis_prompt.tmpl'] || '';
       setPrompt(defaultPrompt);
       setOriginalPrompt(defaultPrompt);
     } catch (err) {
       console.error(err);
+      setPromptError(apiErrorMessage(err, 'Could not load the default prompt.'));
     }
-  };
+  }, []);
 
   useEffect(() => {
     fetchDocuments();
     fetchPromptTemplate();
-  }, []);
+  }, [fetchDocuments, fetchPromptTemplate]);
 
   const handleSelectDocument = (docId: number) => {
     setSelectedDocuments((prev) =>
@@ -74,11 +86,8 @@ const AdhocAnalysis: React.FC = () => {
       });
       setAnalysisResult(res.data.result);
     } catch (err: unknown) {
-      if (axios.isAxiosError<{ error?: string }>(err)) {
-        setError(err.response?.data?.error || err.message || 'An unknown error occurred.');
-      } else {
-        setError(err instanceof Error ? err.message : 'An unknown error occurred.');
-      }
+      console.error(err);
+      setError(apiErrorMessage(err, 'The analysis failed.'));
     } finally {
       setProcessing(false);
     }
@@ -92,17 +101,28 @@ const AdhocAnalysis: React.FC = () => {
         <div className="flex justify-between items-center mb-4">
             <h2 className="text-2xl font-semibold text-gray-700 dark:text-gray-200">Documents to Analyze</h2>
             <div className="flex space-x-2">
-                <button onClick={handleSelectAll} className="bg-gray-200 dark:bg-gray-600 px-4 py-2 rounded">Select All</button>
-                <button onClick={handleSelectNone} className="bg-gray-200 dark:bg-gray-600 px-4 py-2 rounded">Select None</button>
+                <button type="button" onClick={handleSelectAll} className="bg-gray-200 dark:bg-gray-600 px-4 py-2 rounded">Select All</button>
+                <button type="button" onClick={handleSelectNone} className="bg-gray-200 dark:bg-gray-600 px-4 py-2 rounded">Select None</button>
             </div>
         </div>
         {loading ? (
-          <p>Loading documents...</p>
+          <p role="status">Loading documents...</p>
+        ) : loadError ? (
+          <div role="alert" className="rounded border border-red-400 bg-red-50 p-4 text-red-700 dark:bg-gray-800 dark:text-red-400">
+            <p>{loadError}</p>
+            <button
+              type="button"
+              onClick={fetchDocuments}
+              className="mt-3 rounded bg-gray-200 px-4 py-2 text-gray-800 dark:bg-gray-600 dark:text-gray-100"
+            >
+              Try again
+            </button>
+          </div>
         ) : documents.length === 0 ? (
           <NoDocuments
             filterTag={filterTag}
             onReload={fetchDocuments}
-            reloading={processing}
+            reloading={loading}
           />
         ) : (
           <DocumentsToProcess
@@ -114,8 +134,17 @@ const AdhocAnalysis: React.FC = () => {
       </div>
 
       <div className="mb-6">
-        <h2 className="text-xl font-semibold mb-2">Analysis Prompt</h2>
+        <h2 id="adhoc-prompt-heading" className="text-xl font-semibold mb-2">Analysis Prompt</h2>
+        {promptError && (
+          <p role="alert" className="mb-2 text-sm text-red-600 dark:text-red-400">
+            {promptError}{' '}
+            <button type="button" onClick={fetchPromptTemplate} className="underline">
+              Try again
+            </button>
+          </p>
+        )}
         <textarea
+          aria-labelledby="adhoc-prompt-heading"
           value={prompt}
           onChange={(e) => setPrompt(e.target.value)}
           className="w-full h-48 p-2 border rounded dark:bg-gray-700 dark:border-gray-600"
@@ -131,7 +160,7 @@ const AdhocAnalysis: React.FC = () => {
         </button>
         <button
           onClick={handleStartAnalysis}
-          disabled={processing || selectedDocuments.length === 0}
+          disabled={processing || selectedDocuments.length === 0 || prompt.trim() === ''}
           className="bg-blue-600 text-white px-4 py-2 rounded hover:bg-blue-700 disabled:bg-gray-400"
         >
           {processing ? 'Analyzing...' : 'Start Analysis'}
@@ -140,7 +169,7 @@ const AdhocAnalysis: React.FC = () => {
 
       <div className="mb-6">
         <h2 className="text-xl font-semibold mb-2">Analysis Result</h2>
-        <div className={`p-4 border rounded ${!analysisResult && !error ? 'bg-gray-200 dark:bg-gray-800 text-gray-500' : 'bg-gray-50 dark:bg-gray-700 dark:border-gray-600'}`}>
+        <div aria-live="polite" className={`p-4 border rounded ${!analysisResult && !error ? 'bg-gray-200 dark:bg-gray-800 text-gray-500' : 'bg-gray-50 dark:bg-gray-700 dark:border-gray-600'}`}>
           {error ? (
             <pre className="whitespace-pre-wrap text-red-500">{error}</pre>
           ) : analysisResult ? (

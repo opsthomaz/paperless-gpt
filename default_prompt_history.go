@@ -10,6 +10,10 @@ var previousDefaultPrompts = map[string][]string{
 	"correspondent_prompt.tmpl": {
 		"4257eafb65354c82d62a7d4d37453e234172f3a908e6df1bd97aebff964ffc63",
 	},
+	"created_date_prompt.tmpl": {
+		"2217d0e95ece5ecf2f107bbf1b7bc436a53c0803e419b6ecf3a4eac2169e40cd",
+		"5a9c48e8b1bfd40bdbceacf1cbfb9c3859157de0c20259427fa72e28713575d2",
+	},
 	"custom_field_prompt.tmpl": {
 		"391979d2b0518e495ccc77ae2ac2bc7d02ea22c9902b2acdcd807964230b3875",
 		"cad2ed737a0ba79c6519f1e870b2c862c9a108f28f81ca41d6ca5e12ab33603a",
@@ -21,5 +25,8 @@ var previousDefaultPrompts = map[string][]string{
 	},
 	"tag_prompt.tmpl": {
 		"777ee47c0b8b8bb2c857f363a2e2a529a706e090e6fe5668aa3c9eb3cda05e23",
+	},
+	"title_prompt.tmpl": {
+		"afbb91faee19f96ad5603f521f49264e8179dd354e484eeab3975f2aed2973d6",
 	},
 }

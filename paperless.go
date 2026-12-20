@@ -550,6 +550,36 @@ func NewPaperlessClient(baseURL, apiToken string) *PaperlessClient {
 	}
 }
 
+// defaultPaperlessAPIVersion is the paperless-ngx REST API version requested
+// when PAPERLESS_API_VERSION is not set. Version 10 is the current version of
+// paperless-ngx 3.x. Everything this client reads and writes has had the same
+// shape since version 9 (the document "created" field is a date, a select
+// custom field takes the id of its option), and the one endpoint that differs
+// between 9 and 10, the task list, is read in both shapes.
+const defaultPaperlessAPIVersion = "10"
+
+// paperlessAPIVersion returns the API version to request. Without an explicit
+// version paperless-ngx answers with whatever its default is at the time, so
+// a server upgrade could change the shape of responses silently; with one, an
+// unsupported version fails with 406 on the first request instead.
+func paperlessAPIVersion() string {
+	raw := strings.TrimSpace(os.Getenv("PAPERLESS_API_VERSION"))
+	if raw == "" {
+		return defaultPaperlessAPIVersion
+	}
+	if n, err := strconv.Atoi(raw); err != nil || n < 1 {
+		log.Warnf("Invalid PAPERLESS_API_VERSION value %q, using %s", raw, defaultPaperlessAPIVersion)
+		return defaultPaperlessAPIVersion
+	}
+	return raw
+}
+
+// setAPIHeaders sets the headers every paperless-ngx request carries.
+func (client *PaperlessClient) setAPIHeaders(req *http.Request) {
+	req.Header.Set("Authorization", fmt.Sprintf("Token %s", client.APIToken))
+	req.Header.Set("Accept", "application/json; version="+paperlessAPIVersion())
+}
+
 // Do method to make requests to the Paperless-NGX API
 func (client *PaperlessClient) Do(ctx context.Context, method, path string, body io.Reader) (*http.Response, error) {
 	url := fmt.Sprintf("%s/%s", client.BaseURL, strings.TrimLeft(path, "/"))
@@ -557,7 +587,7 @@ func (client *PaperlessClient) Do(ctx context.Context, method, path string, body
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", fmt.Sprintf("Token %s", client.APIToken))
+	client.setAPIHeaders(req)
 
 	// Set Content-Type if body is present
 	if body != nil {
@@ -577,6 +607,11 @@ func (client *PaperlessClient) Do(ctx context.Context, method, path string, body
 			"error":  err,
 		}).Error("HTTP request failed")
 		return nil, fmt.Errorf("HTTP request failed: %w", err)
+	}
+
+	if resp.StatusCode == http.StatusNotAcceptable {
+		log.Errorf("paperless-ngx answered 406 Not Acceptable: it does not serve API version %s (it reports version %q). Set PAPERLESS_API_VERSION to a version this paperless-ngx supports.",
+			paperlessAPIVersion(), resp.Header.Get("X-Api-Version"))
 	}
 
 	// Check if response is HTML instead of JSON for API endpoints
@@ -1100,26 +1135,28 @@ func marshalTagsForHistory(tags []string) string {
 	return string(b)
 }
 
-// withCurrentTags returns the fetched copy of document documentID with its
-// tags replaced by the ones the document has in paperless-ngx right now. Not
-// being able to read them is no reason to drop an update: the copy is then
-// returned as it was fetched.
-func (client *PaperlessClient) withCurrentTags(ctx context.Context, documentID int, doc Document, availableTags map[string]int) Document {
-	tagIDs, err := client.currentDocumentTagIDs(ctx, documentID)
-	if err != nil {
-		log.Warnf("Document %d: could not re-read its current tags, using the tags from when it was fetched: %v", documentID, err)
-		return doc
-	}
-	doc.TagIDs = tagIDs
-	doc.Tags, _ = resolveTagNames(tagIDs, availableTags)
-	return doc
+// documentState is what a document holds in paperless-ngx at the moment an
+// update is written. A field paperless-ngx did not return is left nil.
+type documentState struct {
+	TagIDs        []int
+	Correspondent *int // id; 0 = the document has none
+	DocumentType  *int // id; 0 = the document has none
+	Created       *string
+	Title         *string
+	Content       *string
+	CustomFields  *[]CustomFieldResponse
 }
 
-// currentDocumentTagIDs reads the tag IDs a document carries right now. It
-// asks for the tags only, so the request stays small no matter how long the
-// document's content is.
-func (client *PaperlessClient) currentDocumentTagIDs(ctx context.Context, documentID int) ([]int, error) {
-	path := fmt.Sprintf("api/documents/%d/?fields=id,tags", documentID)
+// currentDocumentState reads the fields of a document an update compares
+// against and records as the previous values. The content is only requested
+// when it is needed, so the request stays small no matter how long the
+// document's text is.
+func (client *PaperlessClient) currentDocumentState(ctx context.Context, documentID int, withContent bool) (*documentState, error) {
+	fields := "id,tags,correspondent,document_type,created,title,custom_fields"
+	if withContent {
+		fields += ",content"
+	}
+	path := fmt.Sprintf("api/documents/%d/?fields=%s", documentID, fields)
 	resp, err := client.Do(ctx, http.MethodGet, path, nil)
 	if err != nil {
 		return nil, err
@@ -1127,22 +1164,192 @@ func (client *PaperlessClient) currentDocumentTagIDs(ctx context.Context, docume
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNotFound {
-		return nil, fmt.Errorf("error fetching tags of document %d: %w", documentID, ErrDocumentNotFound)
+		return nil, fmt.Errorf("error fetching the current state of document %d: %w", documentID, ErrDocumentNotFound)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("error fetching tags of document %d: status %d", documentID, resp.StatusCode)
+		return nil, fmt.Errorf("error fetching the current state of document %d: status %d", documentID, resp.StatusCode)
 	}
 
-	var body struct {
-		Tags *[]int `json:"tags"`
-	}
+	var body map[string]json.RawMessage
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		return nil, fmt.Errorf("error decoding tags of document %d: %w", documentID, err)
+		return nil, fmt.Errorf("error decoding the current state of document %d: %w", documentID, err)
 	}
-	if body.Tags == nil {
-		return nil, fmt.Errorf("error fetching tags of document %d: response has no tags", documentID)
+	rawTags, hasTags := body["tags"]
+	var tagIDs *[]int
+	if hasTags {
+		if err := json.Unmarshal(rawTags, &tagIDs); err != nil {
+			return nil, fmt.Errorf("error decoding tags of document %d: %w", documentID, err)
+		}
 	}
-	return *body.Tags, nil
+	if tagIDs == nil {
+		return nil, fmt.Errorf("error fetching the current state of document %d: response has no tags", documentID)
+	}
+	state := &documentState{TagIDs: *tagIDs}
+
+	// A related object is an id, or null when the document has none.
+	relatedID := func(key string) *int {
+		raw, present := body[key]
+		if !present {
+			return nil
+		}
+		id := 0
+		if err := json.Unmarshal(raw, &id); err != nil {
+			return nil
+		}
+		return &id
+	}
+	text := func(key string) *string {
+		raw, present := body[key]
+		if !present {
+			return nil
+		}
+		var value *string
+		if err := json.Unmarshal(raw, &value); err != nil || value == nil {
+			return nil
+		}
+		return value
+	}
+	state.Correspondent = relatedID("correspondent")
+	state.DocumentType = relatedID("document_type")
+	state.Created = text("created")
+	state.Title = text("title")
+	state.Content = text("content")
+	if raw, present := body["custom_fields"]; present {
+		var customFields []CustomFieldResponse
+		if err := json.Unmarshal(raw, &customFields); err == nil {
+			if customFields == nil {
+				customFields = []CustomFieldResponse{}
+			}
+			state.CustomFields = &customFields
+		}
+	}
+	return state, nil
+}
+
+// PatchDocument sends one PATCH with the given fields and fails on anything
+// but success. It is used where nothing may be dropped silently, such as
+// restoring a value from the history.
+func (client *PaperlessClient) PatchDocument(ctx context.Context, documentID int, fields map[string]interface{}) error {
+	statusCode, body, err := client.patchDocumentFields(ctx, fmt.Sprintf("api/documents/%d/", documentID), documentID, fields)
+	if err != nil {
+		return err
+	}
+	if statusCode != http.StatusOK {
+		return fmt.Errorf("error updating document %d: %d, %s", documentID, statusCode, string(body))
+	}
+	return nil
+}
+
+// isEmptyCustomFieldValue reports whether a suggested custom field value is
+// the model saying it has none: null, an empty string, an empty list.
+func isEmptyCustomFieldValue(value interface{}) bool {
+	switch v := value.(type) {
+	case nil:
+		return true
+	case string:
+		return strings.TrimSpace(v) == ""
+	case []interface{}:
+		return len(v) == 0
+	case []int:
+		return len(v) == 0
+	}
+	return false
+}
+
+// selectOptionID returns the id of the select option a value names. A value
+// that is an option's id is returned as it is; one that is an option's label
+// (ignoring case and surrounding space) becomes that option's id. Anything
+// else is returned unchanged for paperless-ngx to judge.
+func selectOptionID(value interface{}, options []SelectOption) interface{} {
+	text, ok := value.(string)
+	if !ok {
+		return value
+	}
+	text = strings.TrimSpace(text)
+	for _, option := range options {
+		if option.ID == text {
+			return option.ID
+		}
+	}
+	for _, option := range options {
+		if strings.EqualFold(strings.TrimSpace(option.Label), text) {
+			return option.ID
+		}
+	}
+	return value
+}
+
+// previousRef describes the correspondent or document type a document had
+// before an update, for the history. It returns nil when that is not known:
+// the current state could not be read and the caller's copy names nothing
+// (a copy from the document list carries no document type at all).
+func previousRef(state *documentState, pick func(*documentState) *int, entries []NamedEntry, snapshotName string) interface{} {
+	if state != nil {
+		if id := pick(state); id != nil {
+			if *id == 0 {
+				return historyRef{}
+			}
+			return historyRef{ID: id, Name: entryName(entries, *id)}
+		}
+	}
+	if id := entryIDByName(entries, snapshotName); id != nil {
+		return historyRef{ID: id, Name: snapshotName}
+	}
+	return nil
+}
+
+// entryName returns the name of the entry with the given id.
+func entryName(entries []NamedEntry, id int) string {
+	for _, entry := range entries {
+		if entry.ID == id {
+			return entry.Name
+		}
+	}
+	return ""
+}
+
+// entryIDByName returns the id of the entry with exactly this name.
+func entryIDByName(entries []NamedEntry, name string) *int {
+	if name == "" {
+		return nil
+	}
+	for _, entry := range entries {
+		if entry.Name == name {
+			id := entry.ID
+			return &id
+		}
+	}
+	return nil
+}
+
+// withCurrentState returns the fetched copy of a document with the fields an
+// update compares against replaced by what the document holds in
+// paperless-ngx right now. Not being able to read them is no reason to drop
+// an update: the copy is then returned as it was fetched, with a nil state.
+func (client *PaperlessClient) withCurrentState(ctx context.Context, documentID int, doc Document, withContent bool, availableTags map[string]int, correspondents, documentTypes []NamedEntry) (Document, *documentState) {
+	state, err := client.currentDocumentState(ctx, documentID, withContent)
+	if err != nil {
+		log.Warnf("Document %d: could not re-read its current state, using the values from when it was fetched: %v", documentID, err)
+		return doc, nil
+	}
+	doc.TagIDs = state.TagIDs
+	doc.Tags, _ = resolveTagNames(state.TagIDs, availableTags)
+	if state.Correspondent != nil {
+		doc.Correspondent = entryName(correspondents, *state.Correspondent)
+	}
+	if state.DocumentType != nil {
+		doc.DocumentTypeName = entryName(documentTypes, *state.DocumentType)
+	}
+	if state.Created != nil {
+		doc.CreatedDate = *state.Created
+	}
+	if state.Title != nil {
+		doc.Title = *state.Title
+	}
+	if state.Content != nil {
+		doc.Content = *state.Content
+	}
+	return doc, state
 }
 
 // UpdateDocuments updates the specified documents with suggested changes.
@@ -1154,25 +1361,26 @@ func (client *PaperlessClient) currentDocumentTagIDs(ctx context.Context, docume
 // processed document by document), so they are read again here. Tags that
 // another client or a user added or removed in the meantime are then kept as
 // they are instead of being silently reverted.
+//
+// The same read supplies the document's current title, correspondent,
+// document type, created date and (when content is written) content. A value
+// that already is what the suggestion asks for is not sent again, and the
+// history records what the document really held, also when the caller's
+// copy came from a list that carries no document type.
 func (client *PaperlessClient) UpdateDocuments(ctx context.Context, documents []DocumentSuggestion, db *gorm.DB, isUndo bool) error {
 	availableTags, err := client.GetAllTags(ctx)
 	if err != nil {
 		return fmt.Errorf("error fetching available tags: %w", err)
 	}
 
-	availableCorrespondents, err := client.GetAllCorrespondents(ctx)
+	availableCorrespondents, err := client.ListCorrespondents(ctx)
 	if err != nil {
 		return fmt.Errorf("error fetching available correspondents: %w", err)
 	}
 
-	// Build document type name -> ID map
-	documentTypes, err := client.GetAllDocumentTypes(ctx)
+	availableDocumentTypes, err := client.ListDocumentTypes(ctx)
 	if err != nil {
 		return fmt.Errorf("error fetching available document types: %w", err)
-	}
-	availableDocumentTypes := make(map[string]int)
-	for _, dt := range documentTypes {
-		availableDocumentTypes[dt.Name] = dt.ID
 	}
 
 	// Reverse lookup for the tag catalog, used to decide which of a
@@ -1191,6 +1399,7 @@ func (client *PaperlessClient) UpdateDocuments(ctx context.Context, documents []
 	// at the API boundary so paperless-ngx's validator accepts them
 	// (see normalize_monetary.go), and to skip values it would reject.
 	var customFieldTypes map[int]string
+	var customFieldOptions map[int][]SelectOption
 	for _, d := range documents {
 		if len(d.SuggestedCustomFields) > 0 {
 			allFields, err := client.GetCustomFields(ctx)
@@ -1198,8 +1407,10 @@ func (client *PaperlessClient) UpdateDocuments(ctx context.Context, documents []
 				return fmt.Errorf("error fetching custom fields for normalization: %w", err)
 			}
 			customFieldTypes = make(map[int]string, len(allFields))
+			customFieldOptions = make(map[int][]SelectOption, len(allFields))
 			for _, f := range allFields {
 				customFieldTypes[f.ID] = f.DataType
+				customFieldOptions[f.ID] = f.ExtraData.SelectOptions
 			}
 			break
 		}
@@ -1209,10 +1420,17 @@ func (client *PaperlessClient) UpdateDocuments(ctx context.Context, documents []
 
 	for _, document := range documents {
 		documentID := document.ID
-		originalDoc := client.withCurrentTags(ctx, documentID, document.OriginalDocument, availableTags)
+		originalDoc, currentState := client.withCurrentState(ctx, documentID, document.OriginalDocument,
+			document.SuggestedContent != "", availableTags, availableCorrespondents, availableDocumentTypes)
 		updatedFields := make(map[string]interface{})
 		originalFields := make(map[string]interface{})
-		var partialDroppedFields []string
+		// Structured previous and new values for the history, by field.
+		previousData := make(map[string]interface{})
+		newData := make(map[string]interface{})
+		// Fields the model gave no usable answer for are reported with the
+		// fields paperless-ngx rejects: the rest is applied and the document
+		// is flagged for review.
+		partialDroppedFields := slices.Clone(document.FailedFields)
 
 		// isHandoverTag reports whether a tag marks the document as waiting for
 		// paperless-gpt and has to come off once it is processed: the global
@@ -1352,6 +1570,7 @@ func (client *PaperlessClient) UpdateDocuments(ctx context.Context, documents []
 			// Only update tags if there are remaining tags after changes
 			// Sending an empty tags array causes Paperless-NGX to return an error
 			// However, we need to track this for a potential second update
+			previousData["tags"] = historyTagsOf(originalDoc.TagIDs, idToTagName)
 			if len(finalTagIDs) > 0 {
 				originalFields["tags"] = originalDoc.Tags
 				updatedFields["tags"] = finalTagIDs
@@ -1367,48 +1586,88 @@ func (client *PaperlessClient) UpdateDocuments(ctx context.Context, documents []
 		// wins over the suggestion. That leaves paperless-ngx' own classifier (or
 		// a manual correction) in charge and limits the LLM to documents that do
 		// not have a correspondent yet.
-		if document.SuggestedCorrespondent != "" && !strings.EqualFold(strings.TrimSpace(document.SuggestedCorrespondent), originalDoc.Correspondent) &&
+		//
+		// A suggestion that names the correspondent the document already has,
+		// in any spelling, changes nothing: it is not sent and nothing is
+		// created for it.
+		if document.SuggestedCorrespondent != "" &&
+			NormalizeNameKey(document.SuggestedCorrespondent) != NormalizeNameKey(originalDoc.Correspondent) &&
 			!(preserveExistingMetadata && originalDoc.Correspondent != "") {
-			if isNoMatchCorrespondent(document.SuggestedCorrespondent) {
+			correspondentName, verdict, reason := cleanEntityName(document.SuggestedCorrespondent)
+			var corrID int
+			resolved := false
+			switch {
+			case verdict == answerNoMatch:
 				// The correspondent prompt answers "Unknown" when nothing fits.
 				// That is a valid answer meaning "no correspondent", not a
 				// failure: leave the correspondent alone and do not flag the
 				// document, and never create a correspondent named "Unknown".
-				log.Infof("Document %d: no correspondent found (%q), leaving it unchanged", documentID, strings.TrimSpace(document.SuggestedCorrespondent))
-			} else if _, corrID, exists := lookupNamedID("Correspondent", availableCorrespondents, document.SuggestedCorrespondent); exists {
+				log.Infof("Document %d: no correspondent found (%s), leaving it unchanged", documentID, reason)
+			case verdict == answerInvalid:
+				// Only the reason is logged: the text may come from the document.
+				log.Warnf("Document %d: the suggested correspondent is not a name (%s), applying the other changes without it", documentID, reason)
+				partialDroppedFields = append(partialDroppedFields, "correspondent")
+			default:
+				if existing, exists := lookupEntity("Correspondent", availableCorrespondents, correspondentName); exists {
+					corrID, correspondentName, resolved = existing.ID, existing.Name, true
+				} else {
+					objPerms := client.getPermissionsOrWarn(ctx, &originalDoc, "Correspondent %s: Failed to get permissions", correspondentName)
+					newCorrID, err := client.CreateOrGetCorrespondent(ctx, instantiateCorrespondent(correspondentName), objPerms)
+					if err != nil {
+						// Losing the correspondent must not cost the title, tags
+						// and everything else: apply the rest and flag the document
+						// like any other field paperless-ngx rejected. A typical
+						// cause is a correspondent the API user cannot see.
+						log.Warnf("Document %d: could not use correspondent %q, applying the other changes without it: %v", documentID, correspondentName, err)
+						partialDroppedFields = append(partialDroppedFields, "correspondent")
+					} else {
+						availableCorrespondents = append(availableCorrespondents, NamedEntry{ID: newCorrID, Name: correspondentName, DocumentCount: -1})
+						corrID, resolved = newCorrID, true
+					}
+				}
+			}
+			if resolved && !(currentState != nil && currentState.Correspondent != nil && *currentState.Correspondent == corrID) {
 				originalFields["correspondent"] = originalDoc.Correspondent
 				updatedFields["correspondent"] = corrID
-			} else {
-				objPerms := client.getPermissionsOrWarn(ctx, &originalDoc, "Correspondent %s: Failed to get permissions", document.SuggestedCorrespondent)
-				newCorr := instantiateCorrespondent(strings.TrimSpace(document.SuggestedCorrespondent))
-				newCorrID, err := client.CreateOrGetCorrespondent(ctx, newCorr, objPerms)
-				if err != nil {
-					// Losing the correspondent must not cost the title, tags
-					// and everything else: apply the rest and flag the document
-					// like any other field paperless-ngx rejected. A typical
-					// cause is a correspondent the API user cannot see.
-					log.Warnf("Document %d: could not use correspondent %q, applying the other changes without it: %v", documentID, document.SuggestedCorrespondent, err)
-					partialDroppedFields = append(partialDroppedFields, "correspondent")
-				} else {
-					originalFields["correspondent"] = originalDoc.Correspondent
-					updatedFields["correspondent"] = newCorrID
-				}
+				previousData["correspondent"] = previousRef(currentState, func(st *documentState) *int { return st.Correspondent }, availableCorrespondents, originalDoc.Correspondent)
+				newData["correspondent"] = historyRef{ID: &corrID, Name: correspondentName}
+				document.SuggestedCorrespondent = correspondentName
 			}
 		}
 
 		// --- DOCUMENT TYPE ---
 		// Same as above: an existing document type is kept when
-		// PRESERVE_EXISTING_METADATA is enabled.
-		if document.SuggestedDocumentType != "" && !strings.EqualFold(strings.TrimSpace(document.SuggestedDocumentType), originalDoc.DocumentTypeName) &&
+		// PRESERVE_EXISTING_METADATA is enabled, a type the document already
+		// has is not sent again, and an answer that is not a name is dropped.
+		if document.SuggestedDocumentType != "" &&
+			NormalizeNameKey(document.SuggestedDocumentType) != NormalizeNameKey(originalDoc.DocumentTypeName) &&
 			!(preserveExistingMetadata && originalDoc.DocumentTypeName != "") {
-			if docTypeID, err := client.documentTypeIDFor(ctx, availableDocumentTypes, &originalDoc, document.SuggestedDocumentType); err != nil {
-				// Same as for a correspondent: apply the other changes and
-				// flag the document instead of failing the update.
-				log.Warnf("Document %d: could not use document type %q, applying the other changes without it: %v", documentID, document.SuggestedDocumentType, err)
+			documentTypeName, verdict, reason := cleanEntityName(document.SuggestedDocumentType)
+			switch {
+			case verdict == answerNoMatch:
+				log.Infof("Document %d: no document type found (%s), leaving it unchanged", documentID, reason)
+			case verdict == answerInvalid:
+				log.Warnf("Document %d: the suggested document type is not a name (%s), applying the other changes without it", documentID, reason)
 				partialDroppedFields = append(partialDroppedFields, "document_type")
-			} else {
-				originalFields["document_type"] = originalDoc.DocumentTypeName
-				updatedFields["document_type"] = docTypeID
+			default:
+				docTypeID, err := client.documentTypeIDFor(ctx, availableDocumentTypes, &originalDoc, documentTypeName)
+				if err != nil {
+					// Same as for a correspondent: apply the other changes and
+					// flag the document instead of failing the update.
+					log.Warnf("Document %d: could not use document type %q, applying the other changes without it: %v", documentID, documentTypeName, err)
+					partialDroppedFields = append(partialDroppedFields, "document_type")
+				} else if !(currentState != nil && currentState.DocumentType != nil && *currentState.DocumentType == docTypeID) {
+					if existingName := entryName(availableDocumentTypes, docTypeID); existingName != "" {
+						documentTypeName = existingName
+					} else {
+						availableDocumentTypes = append(availableDocumentTypes, NamedEntry{ID: docTypeID, Name: documentTypeName, DocumentCount: -1})
+					}
+					originalFields["document_type"] = originalDoc.DocumentTypeName
+					updatedFields["document_type"] = docTypeID
+					previousData["document_type"] = previousRef(currentState, func(st *documentState) *int { return st.DocumentType }, availableDocumentTypes, originalDoc.DocumentTypeName)
+					newData["document_type"] = historyRef{ID: &docTypeID, Name: documentTypeName}
+					document.SuggestedDocumentType = documentTypeName
+				}
 			}
 		}
 
@@ -1423,6 +1682,8 @@ func (client *PaperlessClient) UpdateDocuments(ctx context.Context, documents []
 		if suggestedTitle != "" && suggestedTitle != originalDoc.Title {
 			originalFields["title"] = originalDoc.Title
 			updatedFields["title"] = suggestedTitle
+			previousData["title"] = historyText{Text: originalDoc.Title}
+			newData["title"] = historyText{Text: suggestedTitle}
 		}
 
 		// --- CREATED DATE ---
@@ -1443,17 +1704,25 @@ func (client *PaperlessClient) UpdateDocuments(ctx context.Context, documents []
 			// reserved for fields paperless-ngx actually rejected.
 			normalizedCreatedDate := normalizeCreatedDate(suggestedCreatedDate)
 			if _, err := time.Parse("2006-01-02", normalizedCreatedDate); err == nil {
-				originalFields["created_date"] = document.OriginalDocument.CreatedDate
-				updatedFields["created_date"] = normalizedCreatedDate
+				// A date the document already has is not written and not
+				// recorded: it is no change.
+				if normalizedCreatedDate != normalizeCreatedDate(originalDoc.CreatedDate) {
+					originalFields["created_date"] = originalDoc.CreatedDate
+					updatedFields["created_date"] = normalizedCreatedDate
+					previousData["created_date"] = historyText{Text: normalizeCreatedDate(originalDoc.CreatedDate)}
+					newData["created_date"] = historyText{Text: normalizedCreatedDate}
+				}
 			} else {
 				log.Warnf("Document %d: created_date %q is not a valid YYYY-MM-DD calendar date, skipping. (%v)", documentID, suggestedCreatedDate, err)
 			}
 		}
 
 		// --- CONTENT ---
-		if document.SuggestedContent != "" && document.SuggestedContent != originalDoc.Content {
+		if document.SuggestedContent != "" && normalizeHistoryContent(document.SuggestedContent) != normalizeHistoryContent(originalDoc.Content) {
 			originalFields["content"] = originalDoc.Content
 			updatedFields["content"] = document.SuggestedContent
+			previousData["content"] = historyContentOf(originalDoc.Content)
+			newData["content"] = historyContentOf(document.SuggestedContent)
 		}
 
 		// --- CUSTOM FIELDS ---
@@ -1467,7 +1736,18 @@ func (client *PaperlessClient) UpdateDocuments(ctx context.Context, documents []
 		var suggestedCustomFields []CustomFieldSuggestion
 		for _, sf := range document.SuggestedCustomFields {
 			dataType := customFieldTypes[sf.ID]
+			// No value is not a value to write: in "update" mode a null or
+			// empty answer would otherwise erase what the field holds.
+			if isEmptyCustomFieldValue(sf.Value) {
+				log.Infof("Document %d: no value suggested for custom field %q (id %d), leaving it unchanged", documentID, sf.Name, sf.ID)
+				continue
+			}
 			value := normalizeCustomFieldValue(dataType, sf.Value)
+			// paperless-ngx stores the id of a select option. A model that
+			// answers with the option's label means that option.
+			if dataType == "select" {
+				value = selectOptionID(value, customFieldOptions[sf.ID])
+			}
 			if err := validateCustomFieldValue(dataType, value); err != nil {
 				log.Warnf("Document %d: custom field %q (id %d) value %v is not valid for its %s type, skipping. (%v)", documentID, sf.Name, sf.ID, sf.Value, dataType, err)
 				continue
@@ -1537,6 +1817,15 @@ func (client *PaperlessClient) UpdateDocuments(ctx context.Context, documents []
 			if string(originalCustomFieldsJSON) != string(finalCustomFieldsJSON) {
 				originalFields["custom_fields"] = string(originalCustomFieldsJSON)
 				updatedFields["custom_fields"] = finalCustomFields
+				// With "replace" the fields the document held are only known
+				// when the state read above returned them.
+				if document.CustomFieldsWriteMode != "replace" {
+					previousData["custom_fields"] = historyCustomFields{Fields: slices.Clone(existingFields)}
+				} else if currentState != nil && currentState.CustomFields != nil {
+					previousData["custom_fields"] = historyCustomFields{Fields: *currentState.CustomFields}
+					originalFields["custom_fields"] = mustHistoryJSON(*currentState.CustomFields)
+				}
+				newData["custom_fields"] = historyCustomFields{Fields: slices.Clone(finalCustomFields)}
 			}
 		}
 
@@ -1580,6 +1869,10 @@ func (client *PaperlessClient) UpdateDocuments(ctx context.Context, documents []
 				// Mark that we need to remove tags
 				// We'll send the tag update directly (even if empty) since there are no other field changes
 				originalFields["tags"] = originalDoc.Tags
+				previousData["tags"] = historyTagsOf(originalDoc.TagIDs, idToTagName)
+				for _, tagID := range finalTagIDs {
+					appliedTagNames = append(appliedTagNames, idToTagName[tagID])
+				}
 				if len(finalTagIDs) > 0 {
 					updatedFields["tags"] = finalTagIDs
 				} else {
@@ -1632,6 +1925,11 @@ func (client *PaperlessClient) UpdateDocuments(ctx context.Context, documents []
 
 		// Check if we need to remove auto/manual tags in a separate update
 		// This happens when tags changed but resulted in an empty array (which we can't send)
+		//
+		// When that removal fails the document keeps its trigger tag. That
+		// must reach the caller as an error: reported as success, the
+		// document would be picked up and processed again at once, forever.
+		var tagRemovalErr error
 		if _, hadTagChange := originalFields["tags"]; hadTagChange {
 			if _, tagsSent := updatedFields["tags"]; !tagsSent {
 				// We detected a tag change but didn't send it because it would be empty
@@ -1642,6 +1940,7 @@ func (client *PaperlessClient) UpdateDocuments(ctx context.Context, documents []
 				currentDoc, err := client.GetDocument(ctx, documentID)
 				if err != nil {
 					log.Warnf("Failed to get current document state for tag removal: %v", err)
+					tagRemovalErr = fmt.Errorf("could not read the document to remove its processing tag: %w", err)
 				} else {
 					// Remove auto/manual tags from current tags. Work on tag
 					// IDs rather than names so tags the API user cannot see
@@ -1678,6 +1977,9 @@ func (client *PaperlessClient) UpdateDocuments(ctx context.Context, documents []
 					if err == nil {
 						tagPath := fmt.Sprintf("api/documents/%d/", documentID)
 						tagResp, err := client.Do(ctx, "PATCH", tagPath, bytes.NewBuffer(tagJsonData))
+						if err != nil {
+							tagRemovalErr = fmt.Errorf("removing the processing tag failed: %w", err)
+						}
 						if err == nil {
 							defer tagResp.Body.Close()
 							if tagResp.StatusCode == http.StatusOK {
@@ -1689,12 +1991,13 @@ func (client *PaperlessClient) UpdateDocuments(ctx context.Context, documents []
 									PreviousValue: marshalTagsForHistory(originalDoc.Tags),
 									NewValue:      marshalTagsForHistory(remainingTagNames),
 								}
-								if err := InsertModification(db, &mod); err != nil {
+								if err := insertModificationWithDetail(db, &mod, previousData["tags"], historyTagsOf(remainingTagIDs, idToTagName)); err != nil {
 									log.Warnf("Error inserting tag modification record: %v", err)
 								}
 							} else {
 								bodyBytes, _ := io.ReadAll(tagResp.Body)
 								log.Warnf("Failed to remove auto/manual tag: %d, %s", tagResp.StatusCode, string(bodyBytes))
+								tagRemovalErr = fmt.Errorf("removing the processing tag failed: %d, %s", tagResp.StatusCode, string(bodyBytes))
 							}
 						}
 					}
@@ -1745,11 +2048,26 @@ func (client *PaperlessClient) UpdateDocuments(ctx context.Context, documents []
 				PreviousValue: prevStr,
 				NewValue:      newStr,
 			}
-			if err := InsertModification(db, &mod); err != nil {
+			// What was sent is what the history records: paperless-ngx may
+			// have rejected single custom fields on the way.
+			switch field {
+			case "tags":
+				if tagIDs, ok := updatedFields[field].([]int); ok {
+					newData[field] = historyTagsOf(tagIDs, idToTagName)
+				}
+			case "custom_fields":
+				if fields, ok := updatedFields[field].([]CustomFieldResponse); ok {
+					newData[field] = historyCustomFields{Fields: fields}
+				}
+			}
+			if err := insertModificationWithDetail(db, &mod, previousData[field], newData[field]); err != nil {
 				return fmt.Errorf("error inserting modification record for document %d: %w", documentID, err)
 			}
 		}
 		client.addSummaryAfterMetadata(ctx, documentID, document.SuggestedSummary, db, isUndo, &firstPartial)
+		if tagRemovalErr != nil {
+			return fmt.Errorf("document %d was updated, but %w", documentID, tagRemovalErr)
+		}
 		log.Printf("Document %d updated successfully.", documentID)
 	}
 	if firstPartial != nil {
@@ -2364,17 +2682,17 @@ func instantiateCorrespondent(name string) Correspondent {
 
 // CreateOrGetCorrespondent creates a new correspondent or returns existing one if name already exists
 func (client *PaperlessClient) CreateOrGetCorrespondent(ctx context.Context, correspondent Correspondent, objPerms *ObjPermissions) (int, error) {
-	// First try to find existing correspondent
-	correspondents, err := client.GetAllCorrespondents(ctx)
+	// First try to find an existing correspondent. One that differs from the
+	// requested name only by capitals, accents, punctuation or spacing is the
+	// same correspondent: creating "ADM do Brasil Ltda." next to
+	// "ADM do Brasil Ltda" only splits its documents over two entries.
+	correspondents, err := client.ListCorrespondents(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("error fetching correspondents: %w", err)
 	}
-
-	// Check if correspondent already exists; paperless-ngx names are unique
-	// regardless of case.
-	if _, id, exists := lookupNamedID("Correspondent", correspondents, correspondent.Name); exists {
-		log.Infof("Using existing correspondent with name %s and ID %d", correspondent.Name, id)
-		return id, nil
+	if existing, exists := lookupEntity("Correspondent", correspondents, correspondent.Name); exists {
+		log.Infof("Using existing correspondent with name %s and ID %d", existing.Name, existing.ID)
+		return existing.ID, nil
 	}
 
 	if objPerms != nil {
@@ -2449,11 +2767,68 @@ func (client *PaperlessClient) GetAllCorrespondents(ctx context.Context) (map[st
 	return correspondentIDMapping, nil
 }
 
+// listNamedEntries reads every correspondent or document type with its
+// document count, following pagination.
+func (client *PaperlessClient) listNamedEntries(ctx context.Context, path string, what string) ([]NamedEntry, error) {
+	var entries []NamedEntry
+	for path != "" {
+		resp, err := client.Do(ctx, "GET", path, nil)
+		if err != nil {
+			return nil, err
+		}
+		var page struct {
+			Results []struct {
+				ID            int    `json:"id"`
+				Name          string `json:"name"`
+				DocumentCount *int   `json:"document_count"`
+			} `json:"results"`
+			Next string `json:"next"`
+		}
+		if resp.StatusCode != http.StatusOK {
+			bodyBytes, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			return nil, fmt.Errorf("error fetching %s: %d, %s", what, resp.StatusCode, string(bodyBytes))
+		}
+		err = json.NewDecoder(resp.Body).Decode(&page)
+		resp.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		for _, result := range page.Results {
+			entry := NamedEntry{ID: result.ID, Name: result.Name, DocumentCount: -1}
+			if result.DocumentCount != nil {
+				entry.DocumentCount = *result.DocumentCount
+			}
+			entries = append(entries, entry)
+		}
+		path = ""
+		if page.Next != "" {
+			nextURL, err := url.Parse(page.Next)
+			if err != nil {
+				return nil, fmt.Errorf("failed to parse next URL for %s: %w", what, err)
+			}
+			path = strings.TrimLeft(nextURL.Path, "/") + "?" + nextURL.RawQuery
+		}
+	}
+	sortNamedEntries(entries)
+	return entries, nil
+}
+
+// ListCorrespondents returns every correspondent with its document count.
+func (client *PaperlessClient) ListCorrespondents(ctx context.Context) ([]NamedEntry, error) {
+	return client.listNamedEntries(ctx, "api/correspondents/?page_size=1000", "correspondents")
+}
+
+// ListDocumentTypes returns every document type with its document count.
+func (client *PaperlessClient) ListDocumentTypes(ctx context.Context) ([]NamedEntry, error) {
+	return client.listNamedEntries(ctx, "api/document_types/?page_size=1000", "document types")
+}
+
 // documentTypeIDFor resolves a suggested document type to its id. Like a
 // correspondent, a type that paperless-ngx does not have yet is created.
-func (client *PaperlessClient) documentTypeIDFor(ctx context.Context, available map[string]int, doc *Document, name string) (int, error) {
-	if _, id, exists := lookupNamedID("Document type", available, name); exists {
-		return id, nil
+func (client *PaperlessClient) documentTypeIDFor(ctx context.Context, available []NamedEntry, doc *Document, name string) (int, error) {
+	if existing, exists := lookupEntity("Document type", available, name); exists {
+		return existing.ID, nil
 	}
 	objPerms := client.getPermissionsOrWarn(ctx, doc, "Document type %s: Failed to get permissions", name)
 	return client.CreateOrGetDocumentType(ctx, strings.TrimSpace(name), objPerms)
@@ -2463,16 +2838,15 @@ func (client *PaperlessClient) documentTypeIDFor(ctx context.Context, available 
 // one when paperless-ngx already has that name (names are unique regardless of
 // case).
 func (client *PaperlessClient) CreateOrGetDocumentType(ctx context.Context, name string, objPerms *ObjPermissions) (int, error) {
-	documentTypes, err := client.GetAllDocumentTypes(ctx)
+	documentTypes, err := client.ListDocumentTypes(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("error fetching document types: %w", err)
 	}
-
-	for _, documentType := range documentTypes {
-		if strings.EqualFold(documentType.Name, name) {
-			log.Infof("Using existing document type with name %s and ID %d", documentType.Name, documentType.ID)
-			return documentType.ID, nil
-		}
+	// As for a correspondent: a type that differs only by capitals, accents,
+	// punctuation or spacing is the same type.
+	if existing, exists := lookupEntity("Document type", documentTypes, name); exists {
+		log.Infof("Using existing document type with name %s and ID %d", existing.Name, existing.ID)
+		return existing.ID, nil
 	}
 
 	// Same shape as a new correspondent: an unset owner is left out, so
@@ -2860,7 +3234,7 @@ func (client *PaperlessClient) UploadDocument(ctx context.Context, pdfData []byt
 		return "", fmt.Errorf("error creating request: %w", err)
 	}
 	req.Header.Set("Content-Type", writer.FormDataContentType())
-	req.Header.Set("Authorization", fmt.Sprintf("Token %s", client.APIToken))
+	client.setAPIHeaders(req)
 
 	// Send the request
 	resp, err := client.HTTPClient.Do(req)
@@ -2928,7 +3302,7 @@ func (client *PaperlessClient) UploadDocumentVersion(ctx context.Context, docume
 		return "", fmt.Errorf("error creating request: %w", err)
 	}
 	req.Header.Set("Content-Type", writer.FormDataContentType())
-	req.Header.Set("Authorization", fmt.Sprintf("Token %s", client.APIToken))
+	client.setAPIHeaders(req)
 
 	resp, err := client.HTTPClient.Do(req)
 	if err != nil {

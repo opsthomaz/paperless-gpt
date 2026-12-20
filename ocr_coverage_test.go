@@ -85,8 +85,6 @@ func storeLegacyPages(t *testing.T, db *gorm.DB, documentID, pages int) {
 	}
 }
 
-func intPtr(i int) *int { return &i }
-
 // The statuses of the coverage check, one document each.
 func TestCoverageStatuses(t *testing.T) {
 	coverageTestGlobals(t)

@@ -7,6 +7,8 @@ import CustomFieldsEditor from './CustomFieldsEditor';
 import LLMProviderSettings from './LLMProviderSettings';
 import TagSettings from './TagSettings';
 import PersistenceWarning from './PersistenceWarning';
+import { apiErrorMessage } from '../apiError';
+import { describeBuild, type VersionInfo } from '../buildInfo';
 
 export interface SettingsData {
   custom_fields_enable: boolean;
@@ -19,26 +21,28 @@ interface SettingsResponse {
   settings: SettingsData;
 }
 
-interface VersionInfo {
-  version: string;
-  commit: string;
-  buildDate: string;
-}
-
 const SupportSection: React.FC = () => {
   const [versionInfo, setVersionInfo] = useState<VersionInfo | null>(null);
+  const [versionError, setVersionError] = useState(false);
 
   useEffect(() => {
+    let cancelled = false;
     const fetchVersion = async () => {
       try {
         const response = await axios.get<VersionInfo>('./api/version');
-        setVersionInfo(response.data);
+        if (!cancelled) setVersionInfo(response.data);
       } catch (error) {
         console.error('Failed to fetch version information:', error);
+        if (!cancelled) setVersionError(true);
       }
     };
     fetchVersion();
+    return () => {
+      cancelled = true;
+    };
   }, []);
+
+  const build = versionInfo ? describeBuild(versionInfo) : null;
 
   return (
     <section
@@ -61,14 +65,17 @@ const SupportSection: React.FC = () => {
       >
         Buy the maintainer a coffee
       </a>
-      {versionInfo && (
+      {build && (
+        <p className="mt-4 text-xs text-faint" data-testid="build-info">
+          paperless-gpt {build.version}
+          {build.details.map((detail) => (
+            <span key={detail}> · {detail}</span>
+          ))}
+        </p>
+      )}
+      {versionError && (
         <p className="mt-4 text-xs text-faint">
-          paperless-gpt {versionInfo.version}
-          {versionInfo.commit &&
-            versionInfo.commit !== 'devCommit' &&
-            versionInfo.commit.length >= 7 && (
-              <span> ({versionInfo.commit.slice(0, 7)})</span>
-            )}
+          Version information could not be loaded.
         </p>
       )}
     </section>
@@ -94,7 +101,7 @@ const Settings: React.FC = () => {
       .catch((error) => {
         console.error('Failed to load editable settings:', error);
         if (!cancelled) {
-          setSettingsError('Could not load editable settings.');
+          setSettingsError(apiErrorMessage(error, 'Could not load editable settings.'));
         }
       })
       .finally(() => {

@@ -53,7 +53,7 @@ func ocrJobTestRouter(t *testing.T) (*App, *gin.Engine) {
 	return app, router
 }
 
-func postJSON(t *testing.T, router *gin.Engine, path, body string) (*httptest.ResponseRecorder, submitResponse) {
+func postOCRJobJSON(t *testing.T, router *gin.Engine, path, body string) (*httptest.ResponseRecorder, submitResponse) {
 	t.Helper()
 	req, err := http.NewRequest(http.MethodPost, path, bytes.NewBufferString(body))
 	require.NoError(t, err)
@@ -72,13 +72,13 @@ func postJSON(t *testing.T, router *gin.Engine, path, body string) (*httptest.Re
 func TestOCRJobQueue_DuplicatesAreCoalesced(t *testing.T) {
 	_, router := ocrJobTestRouter(t)
 
-	w, first := postJSON(t, router, "/api/documents/301/ocr", `{"process_mode": "image"}`)
+	w, first := postOCRJobJSON(t, router, "/api/documents/301/ocr", `{"process_mode": "image"}`)
 	require.Equal(t, http.StatusAccepted, w.Code)
 	require.NotEmpty(t, first.JobID)
 	assert.False(t, first.AlreadyQueued)
 
 	for i := 0; i < 100; i++ {
-		w, again := postJSON(t, router, "/api/documents/301/ocr", `{"process_mode": "image"}`)
+		w, again := postOCRJobJSON(t, router, "/api/documents/301/ocr", `{"process_mode": "image"}`)
 		require.Equal(t, http.StatusAccepted, w.Code)
 		assert.Equal(t, first.JobID, again.JobID, "the waiting job is returned")
 		assert.True(t, again.AlreadyQueued)
@@ -87,7 +87,7 @@ func TestOCRJobQueue_DuplicatesAreCoalesced(t *testing.T) {
 	assert.Len(t, jobStore.GetAllJobs(), 1)
 
 	// Another document is not affected.
-	w, other := postJSON(t, router, "/api/documents/302/ocr", `{"process_mode": "image"}`)
+	w, other := postOCRJobJSON(t, router, "/api/documents/302/ocr", `{"process_mode": "image"}`)
 	require.Equal(t, http.StatusAccepted, w.Code)
 	assert.NotEqual(t, first.JobID, other.JobID)
 	assert.Len(t, jobQueue, 2)
@@ -99,7 +99,7 @@ func TestOCRJobQueue_RunningAutomaticJobCountsAsDuplicate(t *testing.T) {
 	_, router := ocrJobTestRouter(t)
 	jobStore.addJob(&Job{ID: "auto-run", DocumentID: 303, Status: "in_progress", CreatedAt: time.Now(), UpdatedAt: time.Now()})
 
-	w, resp := postJSON(t, router, "/api/documents/303/ocr", `{}`)
+	w, resp := postOCRJobJSON(t, router, "/api/documents/303/ocr", `{}`)
 
 	require.Equal(t, http.StatusAccepted, w.Code)
 	assert.Equal(t, "auto-run", resp.JobID)
@@ -111,7 +111,7 @@ func TestOCRJobQueue_RunningAutomaticJobCountsAsDuplicate(t *testing.T) {
 func TestOCRJobQueue_FullQueueDoesNotBlockTheHandler(t *testing.T) {
 	_, router := ocrJobTestRouter(t)
 	for i := 0; i < cap(jobQueue); i++ {
-		w, _ := postJSON(t, router, fmt.Sprintf("/api/documents/%d/ocr", 1000+i), `{}`)
+		w, _ := postOCRJobJSON(t, router, fmt.Sprintf("/api/documents/%d/ocr", 1000+i), `{}`)
 		require.Equal(t, http.StatusAccepted, w.Code)
 	}
 	require.Len(t, jobQueue, cap(jobQueue))
@@ -119,7 +119,7 @@ func TestOCRJobQueue_FullQueueDoesNotBlockTheHandler(t *testing.T) {
 
 	done := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
-		w, _ := postJSON(t, router, "/api/documents/9999/ocr", `{}`)
+		w, _ := postOCRJobJSON(t, router, "/api/documents/9999/ocr", `{}`)
 		done <- w
 	}()
 
@@ -140,10 +140,10 @@ func TestOCRJobQueue_PendingJobCanBeCancelled(t *testing.T) {
 	var ocrCalls atomic.Int32
 	app.docProcessor = nil
 
-	w, resp := postJSON(t, router, "/api/documents/304/ocr", `{}`)
+	w, resp := postOCRJobJSON(t, router, "/api/documents/304/ocr", `{}`)
 	require.Equal(t, http.StatusAccepted, w.Code)
 
-	w, _ = postJSON(t, router, "/api/ocr/jobs/"+resp.JobID+"/stop", "")
+	w, _ = postOCRJobJSON(t, router, "/api/ocr/jobs/"+resp.JobID+"/stop", "")
 	require.Equal(t, http.StatusNoContent, w.Code, "a waiting job can be stopped")
 
 	job, exists := jobStore.getJob(resp.JobID)
@@ -166,14 +166,14 @@ func TestOCRJobQueue_PendingJobCanBeCancelled(t *testing.T) {
 	assert.Equal(t, "cancelled", job.Status)
 
 	// Stopping it again, or an unknown job, is a 404.
-	w, _ = postJSON(t, router, "/api/ocr/jobs/"+resp.JobID+"/stop", "")
+	w, _ = postOCRJobJSON(t, router, "/api/ocr/jobs/"+resp.JobID+"/stop", "")
 	assert.Equal(t, http.StatusNotFound, w.Code)
-	w, _ = postJSON(t, router, "/api/ocr/jobs/no-such-job/stop", "")
+	w, _ = postOCRJobJSON(t, router, "/api/ocr/jobs/no-such-job/stop", "")
 	assert.Equal(t, http.StatusNotFound, w.Code)
 
 	// The document is free for a new run.
 	app.Client = &mockPaperlessClient{}
-	w, next := postJSON(t, router, "/api/documents/304/ocr", `{}`)
+	w, next := postOCRJobJSON(t, router, "/api/documents/304/ocr", `{}`)
 	require.Equal(t, http.StatusAccepted, w.Code)
 	assert.NotEqual(t, resp.JobID, next.JobID)
 	assert.False(t, next.AlreadyQueued)
@@ -198,7 +198,7 @@ func TestOCRJobQueue_RunningJobCanBeCancelled(t *testing.T) {
 	}()
 	require.Eventually(t, func() bool { return len(provider.calledPages()) > 0 }, 2*time.Second, 5*time.Millisecond)
 
-	w, _ := postJSON(t, router, "/api/ocr/jobs/"+jobID+"/stop", "")
+	w, _ := postOCRJobJSON(t, router, "/api/ocr/jobs/"+jobID+"/stop", "")
 	require.Equal(t, http.StatusNoContent, w.Code)
 
 	select {

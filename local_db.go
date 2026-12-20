@@ -128,6 +128,9 @@ func InitializeDB() *gorm.DB {
 	if err := migrateLegacyOCRPageResults(db); err != nil {
 		log.Fatalf("Failed to migrate stored OCR page results: %v", err)
 	}
+	if err := migrateHistoryStore(db); err != nil {
+		log.Fatalf("Failed to migrate the modification history details: %v", err)
+	}
 
 	return db
 }

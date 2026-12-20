@@ -11,6 +11,14 @@ services:
     environment:
       PUID: ${PUID:-10001}
       PGID: ${PGID:-10001}
+      # The web app has no login of its own. List the host names and
+      # addresses it is opened with; requests for any other host name are
+      # refused, so a website cannot reach it through a name of its own
+      # (DNS rebinding). An entry without a port matches every port.
+      # ALLOWED_HOSTS: paperless-gpt.example.com,192.168.1.10:8080,localhost:8080
+      # Address of paperless-ngx as your browser reaches it, for links to
+      # documents.
+      # PAPERLESS_PUBLIC_URL: https://paperless.example.com
     security_opt:
       - no-new-privileges:true
     cap_drop:

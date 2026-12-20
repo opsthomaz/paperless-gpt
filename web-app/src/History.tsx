@@ -1,16 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import UndoCard from './components/UndoCard';
+import { HistoryEntry, undoErrorMessage } from './components/historyEntry';
 
-interface ModificationHistory {
-  ID: number;
-  DocumentID: number;
-  DateChanged: string;
-  ModField: string;
-  PreviousValue: string;
-  NewValue: string;
-  Undone: boolean;
-  UndoneDate: string | null;
-}
+type ModificationHistory = HistoryEntry;
 
 interface PaginatedResponse {
   items: ModificationHistory[];
@@ -28,6 +20,8 @@ const History: React.FC = () => {
   const [currentPage, setCurrentPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
   const [totalItems, setTotalItems] = useState(0);
+  // What the server answered when it refused or failed an undo, by entry.
+  const [undoErrors, setUndoErrors] = useState<Record<number, string>>({});
   const pageSize = 20;
 
   // Get Paperless URL
@@ -78,19 +72,31 @@ const History: React.FC = () => {
       });
       
       if (!response.ok) {
-        throw new Error('Failed to undo modification');
+        // The server says why: the entry cannot be undone, or the document
+        // changed again since. Show that on the entry and keep the list.
+        const body = await response.json().catch(() => null);
+        setUndoErrors(errors => ({ ...errors, [id]: undoErrorMessage(response.status, body) }));
+        return;
       }
   
       // Use ISO 8601 format for consistency
       const now = new Date().toISOString();
       
+      setUndoErrors(errors => {
+        const rest = { ...errors };
+        delete rest[id];
+        return rest;
+      });
       setModifications(mods => mods.map(mod => 
         mod.ID === id
           ? { ...mod, Undone: true, UndoneDate: now }
           : mod
       ));
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to undo modification');
+      setUndoErrors(errors => ({
+        ...errors,
+        [id]: err instanceof Error ? err.message : 'Failed to undo modification',
+      }));
     }
   };
 
@@ -116,7 +122,9 @@ const History: React.FC = () => {
         Modification History
       </h1>
       <div className="mb-6 text-sm text-gray-500 dark:text-gray-400">
-        Note: when undoing tag changes, this will not re-add 'paperless-gpt-auto'
+        Undo puts back the value a document had before a change, unless the document
+        was changed again since. Undoing a tag change does not put back the tag that
+        starts processing (such as 'paperless-gpt-auto').
       </div>
       {modifications.length === 0 ? (
         <p className="text-gray-500 dark:text-gray-400 text-center">
@@ -129,6 +137,7 @@ const History: React.FC = () => {
               <UndoCard
                 key={modification.ID}
                 {...modification}
+                undoError={undoErrors[modification.ID]}
                 onUndo={handleUndo}
                 paperlessUrl={paperlessUrl}
               />
