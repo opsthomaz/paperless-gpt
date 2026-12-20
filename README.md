@@ -43,7 +43,18 @@ local vision model for OCR, so most of the work went into making unattended OCR 
   caps the list sent to the model.
 - Custom fields: select values are mapped back to option ids, and one refused field no longer discards
   the whole update.
-- `OBJ_PERMISSIONS` sets the permissions of newly created tags and correspondents.
+- `OBJ_PERMISSIONS` sets the permissions of newly created tags, correspondents and document types.
+- A suggested document type that paperless-ngx does not have yet is created, like a tag or a
+  correspondent.
+
+**Claude**
+
+- `LLM_PROVIDER=anthropic` and `VISION_LLM_PROVIDER=anthropic` use the official Anthropic SDK: the
+  answer is read from the text of the response, no sampling parameters are sent, and long OCR output
+  is streamed.
+- A second way to reach Claude, through the Claude Code CLI and a Claude subscription, and a switch
+  between the two on the Settings page. See
+  [AI Provider](#ai-provider-api-credits-vs-personal-claude-account).
 
 **Privacy and operations**
 
@@ -285,6 +296,8 @@ https://github.com/user-attachments/assets/bd5d38b9-9309-40b9-93ca-918dfa4f3fd4
     - [Metadata Copying Limitations](#metadata-copying-limitations)
     - [Safety Features](#safety-features)
     - [Usage Recommendations](#usage-recommendations)
+  - [AI Provider: API credits vs. personal Claude account](#ai-provider-api-credits-vs-personal-claude-account)
+    - [Authenticating the container for personal mode](#authenticating-the-container-for-personal-mode)
   - [Configuration](#configuration)
     - [Environment Variables](#environment-variables)
     - [Using a Different AI Provider](#using-a-different-ai-provider)
@@ -819,6 +832,40 @@ For best results with the enhanced OCR features:
 
 5. **Tagging Strategy**: Use the OCR complete tag (`PDF_OCR_COMPLETE_TAG`) to track which documents have already been processed.
 
+## AI Provider: API credits vs. personal Claude account
+
+paperless-gpt can reach Claude in two ways, switchable at runtime from **Settings → AI provider** in the web UI (no restart needed; the choice is stored in `config/llm-settings.json` and survives restarts):
+
+| Mode | How it works | Cost | When to use |
+|------|--------------|------|-------------|
+| **API credits** | The provider from `LLM_PROVIDER` / `VISION_LLM_PROVIDER` (normally the Anthropic API with `ANTHROPIC_API_KEY`) | Billed per token; needs a positive credit balance | High volume, lowest latency, exact model IDs |
+| **Personal account** | The bundled Claude Code CLI (`claude -p`) authenticated with your Claude Pro/Max subscription | No API credits; draws on the subscription's usage limits | Low/steady volume when you already pay for a subscription |
+
+Each mode remembers its own **classification model** and **OCR / vision model**, chosen from a catalog or typed as a custom ID. Personal mode accepts the CLI aliases `sonnet`, `opus`, `haiku` or a full model name. The **Test connection** button sends one tiny prompt through the selected mode and model without changing the running configuration; **Save & apply** builds the new providers first and only then swaps them in, so a failed switch leaves the current setup untouched. Requests already in flight finish on the provider they started with.
+
+With `LLM_PROVIDER=anthropic` / `VISION_LLM_PROVIDER=anthropic`, paperless-gpt talks to the Anthropic API through the official SDK. Current Claude models always think before they answer and reject sampling parameters; this provider reads the answer from the text of the response, sends no `temperature`, and streams, so a large `VISION_LLM_MAX_TOKENS` works.
+
+Personal mode trade-offs: every call spawns a full Claude Code agent turn, so expect roughly 5x the tokens and latency of a direct API call, and processing pauses when the subscription's usage window is exhausted.
+
+A model chosen on the Settings page takes precedence over `LLM_MODEL` and `VISION_LLM_MODEL`; the page shows what is active.
+
+### Authenticating the container for personal mode
+
+The Docker image for linux/amd64 ships the Claude Code CLI (pinned by version and SHA-256 in the `Dockerfile`). Give it a long-lived subscription token:
+
+```bash
+claude setup-token                 # on any machine where you are logged in; opens the browser
+# paste the printed sk-ant-oat01-… token into your compose environment:
+CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-...
+docker compose up -d paperless-gpt
+```
+
+Alternatively mount a volume at `CLAUDE_CONFIG_DIR` (`/app/claude`) and run `docker compose exec -it -u 10001 paperless-gpt claude auth login` once. The settings page shows whether the container's CLI is found and logged in.
+
+Related environment variables: `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_TIMEOUT` (per-call timeout, default `180s`), `CLAUDE_CODE_MAX_TURNS` (default `8`), `CLAUDE_CODE_EFFORT` (`low`…`max`, default = CLI default), `CLAUDE_CODE_EXTRA_ARGS`, `CLAUDE_CODE_BINARY`. `ANTHROPIC_API_KEY` is never passed to the CLI, so personal mode can never fall back to metered API calls.
+
+API endpoints behind the page: `GET /api/llm-settings` (selection, active providers, catalog, readiness), `PUT /api/llm-settings` (apply), `POST /api/llm-settings/test` (probe a mode/model).
+
 ## Configuration
 
 ### Environment Variables
@@ -837,13 +884,19 @@ For best results with the enhanced OCR features:
 | `AUTO_TAG_MAX_RETRIES`              | How many times suggestion generation (title/tags/correspondent/document type) may fail for a document in the auto-tag poll before paperless-gpt gives up: the auto tag is removed and `FAIL_TAG` applied, so the document stops being retried (and re-billed) every cycle and stops occupying a slot in the poll's page of 25. Counted in memory — a restart resets the count. Attempts that fail because the LLM provider or paperless-ngx can't be reached at all (DNS failure, connection refused or dropped) don't count: the document waits until it can be processed. Set to `0` to keep retrying forever. | No       | 3                          |
 | `FAIL_TAG`                          | Tag applied to a document when paperless-gpt could not apply the full LLM suggestion. Two cases trigger it: (1) **partial success** — paperless-ngx rejected one or more fields (e.g. a suggested value a custom field's type cannot accept); paperless-gpt drops the rejected fields, retries the update with the rest, and applies this tag so the user knows the document needs review; (2) **hard failure** — the update could not be salvaged; paperless-gpt removes the auto tag (to break the processing loop) and applies this tag; (3) **repeated OCR failure** — OCR processing of the document failed `OCR_MAX_RETRIES` times in a row; paperless-gpt removes the auto OCR tag and applies this tag. The tag is created automatically in paperless-ngx at startup if it does not exist. | No       | paperless-gpt-failed       |
 | `AUTO_TAG_COMPLETE`                 | Tag added to documents after auto-processing is complete. Only applied during auto-processing, not manual review. Set to an empty string (`AUTO_TAG_COMPLETE=""`) to disable. When the variable is unset, the default tag is used. The tag is created automatically in paperless-ngx at startup if it does not exist. | No       | paperless-gpt-auto-complete |
-| `LLM_PROVIDER`                      | AI backend (`openai`, `ollama`, `googleai`, `mistral`, or `anthropic`).                                                                                                                       | Yes      |                            |
+| `LLM_PROVIDER`                      | AI backend (`openai`, `ollama`, `googleai`, `mistral`, `anthropic`, or `claudecode` for the Claude Code CLI with a Claude subscription). See [AI Provider](#ai-provider-api-credits-vs-personal-claude-account). | Yes      |                            |
 | `LLM_MODEL`                         | AI model name (e.g., `gpt-4o`, `mistral-large-latest`, `qwen3:8b`, `claude-sonnet-4-5`).                                                                                               | Yes      |                            |
 | `OPENAI_API_KEY`                    | OpenAI API key (required if using OpenAI).                                                                                                                                                    | Cond.    |                            |
 | `MISTRAL_API_KEY`                   | Mistral API key (required if using Mistral).                                                                                                                                                  | Cond.    |                            |
 | `MISTRAL_OCR_IMAGE_LIMIT`           | Max images Mistral OCR extracts per document when `OCR_PROVIDER` is `mistral_ocr`. Unset uses the API default.                                                                               | No       |                            |
 | `MISTRAL_OCR_IMAGE_MIN_SIZE`        | Min height/width (px) for a region to be extracted as an image rather than transcribed, when `OCR_PROVIDER` is `mistral_ocr`. Raise this to stop small boxed fields (e.g. handwritten form entries) from being skipped as images. | No       |                            |
 | `ANTHROPIC_API_KEY`                 | Anthropic API key (required if using Anthropic/Claude).                                                                                                                                       | Cond.    |                            |
+| `CLAUDE_CODE_OAUTH_TOKEN`           | Claude subscription token from `claude setup-token`, for personal account mode. See [AI Provider](#ai-provider-api-credits-vs-personal-claude-account).                                       | No       |                            |
+| `CLAUDE_CODE_TIMEOUT`               | Timeout for one Claude Code CLI call, as a Go duration.                                                                                                                                       | No       | 180s                       |
+| `CLAUDE_CODE_MAX_TURNS`             | Upper bound on agent turns per Claude Code CLI call.                                                                                                                                          | No       | 8                          |
+| `CLAUDE_CODE_EFFORT`                | Effort level passed to the Claude Code CLI (`low`, `medium`, `high`, `xhigh`, `max`). Unset uses the CLI default.                                                                             | No       |                            |
+| `CLAUDE_CODE_EXTRA_ARGS`            | Extra space-separated flags passed to the Claude Code CLI on every call.                                                                                                                      | No       |                            |
+| `CLAUDE_CODE_BINARY`                | Path of the Claude Code CLI.                                                                                                                                                                  | No       | claude                     |
 | `OPENAI_API_TYPE`                   | Set to `azure` to use Azure OpenAI Service.                                                                                                                                                   | No       |                            |
 | `OPENAI_BASE_URL`                   | Base URL for OpenAI API. Use it to point to any OpenAI-compatible endpoint (OpenRouter, LM Studio, vLLM, LiteLLM, llama.cpp, Groq, …) — see [OpenAI-compatible providers](docs/openai_compatible_providers.md) for ready-made configurations. For Azure OpenAI, set to your deployment URL (e.g., `https://your-resource.openai.azure.com`). | No       |                            |
 | `OPENAI_HEADERS`                    | Comma-separated `Key=Value` pairs added as HTTP headers to every OpenAI-compatible request (e.g. `OPENAI_HEADERS=User-Agent=paperless-gpt/1.0`).                                                                                     | No       |                            |
@@ -863,7 +916,7 @@ For best results with the enhanced OCR features:
 | `SUGGESTION_JOB_TIMEOUT_SECONDS`    | Optional timeout for async manual suggestion jobs. Leave unset to disable; set a bounded value for slow local inference when jobs must not run forever.                                      | No       |                            |
 | `OCR_PROVIDER`                      | OCR provider to use (`llm`, `azure`, `google_docai`, `docling`, or `mistral_ocr`).                                                                                                             | No       | llm                        |
 | `OCR_PROCESS_MODE`                  | Method for processing documents: `image` (convert to images first), `pdf` (process PDF pages directly), or `whole_pdf` (entire PDF at once).                                                  | No       | image                      |
-| `VISION_LLM_PROVIDER`               | AI backend for LLM OCR (`openai`, `ollama`, `mistral`, or `anthropic`). Required if OCR_PROVIDER is `llm`.                                                                                    | Cond.    |                            |
+| `VISION_LLM_PROVIDER`               | AI backend for LLM OCR (`openai`, `ollama`, `mistral`, `anthropic`, or `claudecode`). Required if OCR_PROVIDER is `llm`.                                                                      | Cond.    |                            |
 | `VISION_LLM_MODEL`                  | Model name for LLM OCR (e.g. `minicpm-v`). Required if OCR_PROVIDER is `llm`.                                                                                                                 | Cond.    |                            |
 | `VISION_LLM_REQUESTS_PER_MINUTE`    | Maximum requests per minute for the Vision LLM. Useful for managing API costs or local LLM load.                                                                                              | No       | 120                        |
 | `VISION_LLM_FREQUENCY_PENALTY`      | OpenAI-style `frequency_penalty` (-2 to 2) sent with Vision LLM OCR requests (OpenAI-compatible providers, including llama.cpp's server). Discourages repetition loops, but can damage text that legitimately repeats, such as table rows; test on real documents before enabling. Unset or `0` sends nothing. Other repetition controls (`repeat_penalty`, DRY) are not part of the OpenAI request and have to be set on the model server. | No       |                            |
@@ -915,8 +968,10 @@ For best results with the enhanced OCR features:
 | `AUTO_GENERATE_TITLE`               | Generate titles automatically if `paperless-gpt-auto` is used.                                                                                                                                | No       | true                       |
 | `AUTO_GENERATE_TAGS`                | Generate tags automatically if `paperless-gpt-auto` is used.                                                                                                                                  | No       | true                       |
 | `CREATE_NEW_TAGS`                   | Allow the LLM to suggest new tags that don't exist in paperless-ngx yet. When enabled, new tags will be created automatically in paperless-ngx.                                               | No       | false                      |
+| `TAGS_AUTO_CREATE`                  | Deprecated alias for `CREATE_NEW_TAGS`.                                                                                                                                                       | No       |                            |
+| `ENABLE_AUTO_CUSTOM_FIELDS`         | Set to `true` to switch custom field suggestions on regardless of the saved setting. The fields to fill are still chosen on the Settings page.                                                | No       | false                      |
 | `AUTO_GENERATE_CORRESPONDENTS`      | Generate correspondents automatically if `paperless-gpt-auto` is used.                                                                                                                        | No       | true                       |
-| `AUTO_GENERATE_DOCUMENT_TYPE`       | Generate document types automatically if `paperless-gpt-auto` is used. Only existing document types from paperless-ngx will be used.                                                          | No       | true                       |
+| `AUTO_GENERATE_DOCUMENT_TYPE`       | Generate document types automatically if `paperless-gpt-auto` is used. A suggested type that does not exist in paperless-ngx yet is created.                                                  | No       | true                       |
 | `AUTO_GENERATE_CREATED_DATE`        | Generate the created dates automatically if `paperless-gpt-auto` is used.                                                                                                                     | No       | true                       |
 | `TOKEN_LIMIT`                       | Maximum tokens allowed for prompts/content. Set to `0` to disable limit. Useful for smaller LLMs.                                                                                             | No       |                            |
 | `REMOVE_FROM_CONTENT`               | Comma-separated list of literal strings removed from document content before it is sent to the LLM for suggestions/analysis. Useful for stripping boilerplate (e.g. scanner watermarks) that confuses the model.                    | No       |                            |
@@ -925,6 +980,7 @@ For best results with the enhanced OCR features:
 | `IMAGE_MAX_TOTAL_PIXELS`            | Maximum total pixel count (width × height) when rendering document pages to images.                                                                                                           | No       | 40000000                   |
 | `IMAGE_MAX_RENDER_DPI`              | Maximum DPI used when rendering document pages to images.                                                                                                                                     | No       | 600                        |
 | `IMAGE_MAX_FILE_BYTES`              | Maximum JPEG file size in bytes for rendered page images. Images exceeding this are compressed or resized.                                                                                     | No       | 10485760                   |
+| `IMAGE_JPEG_QUALITY`                | JPEG quality (1-100) for rendered page images. When the image exceeds `IMAGE_MAX_FILE_BYTES` the quality is lowered in steps of 5 down to 60 before the image is resized. Unset keeps the built-in behaviour (quality 75). | No       |                            |
 | `CORRESPONDENT_BLACK_LIST`          | A comma-separated list of names to exclude from the correspondents suggestions. Example: `John Doe, Jane Smith`.                                                                              | No       |                            |
 | `CORRESPONDENT_PROMPT_LIMIT`        | Maximum number of existing correspondents embedded into the correspondent suggestion prompt; names occurring in the document are preferred. `0` (default) sends the full list. Useful for large installations and local LLMs with small context windows. | No       | 0                          |
 
@@ -933,8 +989,8 @@ For best results with the enhanced OCR features:
 
 ### Using a Different AI Provider
 
-`LLM_PROVIDER` accepts `openai`, `ollama`, `googleai`, `mistral` and
-`anthropic`. That list is shorter than it looks: **any service that speaks the
+`LLM_PROVIDER` accepts `openai`, `ollama`, `googleai`, `mistral`,
+`anthropic` and `claudecode`. That list is shorter than it looks: **any service that speaks the
 OpenAI chat-completions API works via `LLM_PROVIDER=openai` plus
 `OPENAI_BASE_URL`**, without a code change or a new release.
 
